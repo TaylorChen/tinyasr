@@ -24,3 +24,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+[[bin]]
+name = "tinyasr"
+path = "src/bin/tinyasr/main.rs"
+required-features = ["std"]

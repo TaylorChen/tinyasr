@@ -1,3 +1,32 @@
+# tinyasr · 中文本地转写 CLI（TaylorChen Fork）
+
+本 Fork 在 [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) 的 Rust 库上新增本地命令行工具，并修复 ARM 多线程计算在 Debug 模式下可能出现的偏移下溢。下方保留上游说明，许可证沿用 [Apache-2.0](LICENSE)。
+
+| 功能 | 用法与结果 |
+| --- | --- |
+| 文字稿 | 默认 TXT，兼容 `tinyasr 输入 [输出.txt]` 和安装别名后的 `asr 输入 [输出.txt]`。Markdown 用 `--format md`。加 `--timestamps` 显示每句起止时间。 |
+| 时间轴 | `--format json` 包含全文、解码时长、词级和句级起止毫秒。中文通常按单字计时。按标点、TinyPar 换行或至少一秒停顿断句，时间取首尾词。 |
+| 字幕 | `--format srt` 或 `--format vtt`，按词时间切分，每条最多两行，优先在标点处换行。 |
+| 多格式与批量 | `--format all` 每个文件只识别一次，生成 TXT、Markdown、SRT、WebVTT 和 JSON。`--batch 目录` 顺序处理第一层常用音视频，失败后继续，最终返回非零。 |
+
+### 快速开始
+
+需要支持 edition 2024 的 Rust/Cargo、PATH 中的 ffmpeg 和本地模型。将 `zh.tzf`、`silero_vad.onnx` 放在 `$HOME/tinyasr/models`，也可指定 `--model-dir`。同目录有 `tinypar.tpar` 时自动分段。CLI 不下载模型。详见[安装两个命令、输出规则和回退步骤](CLI.zh-CN.md)。
+
+在仓库根目录构建。把示例文件和目录替换为自己的路径。
+
+```sh
+cargo build --release --offline --bin tinyasr
+./target/release/tinyasr "课程.mp4" "整理/正文.txt"
+./target/release/tinyasr --format md --timestamps "课程.mp4"
+./target/release/tinyasr --format all --output-dir 成果 "课程.mp4"
+./target/release/tinyasr --batch 录音目录 --format all --output-dir 批量成果
+```
+
+当前 CLI 固定简体中文，读取第一条音轨。时间为模型估计值，从解码音频起点计算。批量不递归，同名目标发生冲突时拒绝覆盖，请更换输出目录。以下多语言能力和在线演示属于上游项目。
+
+---
+
 # tinyasr
 
 **tinyasr** is a lightweight speech recognition library and collection of quantized INT4 Zipformer models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly).
