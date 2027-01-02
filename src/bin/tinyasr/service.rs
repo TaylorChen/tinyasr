@@ -45,9 +45,16 @@ pub(super) struct Live<'a> {
     total: u64,
 }
 impl<'a> Live<'a> {
-    pub fn new(models: &'a Models) -> Result<Self> {
+    pub fn new(models: &'a Models, beam: usize) -> Result<Self> {
         Ok(Self {
-            session: Session::new(models, "zh-Hans", Default::default())?,
+            session: Session::new(
+                models,
+                "zh-Hans",
+                tinyasr::Options {
+                    beam,
+                    ..Default::default()
+                },
+            )?,
             frozen: vec![],
             total: 0,
         })
@@ -108,7 +115,7 @@ impl<'a> Live<'a> {
 // 每 100 ms 回复一行，空行表示没有变化。短块只能出现在 EOF。
 pub fn live() -> Result<()> {
     let models = load_models(None)?;
-    let mut live = Live::new(&models)?;
+    let mut live = Live::new(&models, tinyasr::DEFAULT_BEAM)?;
     let fmt = env::args().nth(2).unwrap_or_default();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();

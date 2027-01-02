@@ -151,8 +151,8 @@ fn inputs(o: &Options) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn decoder(path: Option<&Path>) -> Result<Command> {
-    let mut decoder = Command::new("ffmpeg");
+fn decoder(path: Option<&Path>, program: &Path) -> Result<Command> {
+    let mut decoder = Command::new(program);
     decoder
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
@@ -190,7 +190,7 @@ fn recognize(
     if capture {
         t.enable_trace();
     }
-    let mut child = decoder(path)?
+    let mut child = decoder(path, Path::new("ffmpeg"))?
         .spawn()
         .map_err(|e| format!("无法启动 ffmpeg：{e}"))?;
     let mut pipe = child.stdout.take().unwrap();
@@ -312,6 +312,10 @@ fn load_models(models: Option<PathBuf>) -> Result<Models> {
         .or_else(|| env::var_os("TINYASR_MODEL_DIR").map(PathBuf::from))
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join("tinyasr/models")))
         .ok_or("请指定 --model-dir")?;
+    models_at(&dir, 5)
+}
+
+fn models_at(dir: &Path, threads: usize) -> Result<Models> {
     let mut models = Models::load_file(dir.join("zh.tzf"), dir.join("silero_vad.onnx"))
         .map_err(|e| format!("加载模型 {} 失败：{e}", dir.display()))?;
     let para = dir.join("tinypar.tpar");
@@ -320,7 +324,7 @@ fn load_models(models: Option<PathBuf>) -> Result<Models> {
     } else {
         eprintln!("缺少 tinypar.tpar，已关闭自动分段")
     }
-    models.set_threads(5);
+    models.set_threads(threads);
     Ok(models)
 }
 

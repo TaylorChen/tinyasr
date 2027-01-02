@@ -1,0 +1,30 @@
+# 仅限可信本机。相对路径以配置文件所在目录为准。
+host = '127.0.0.1'
+port = 8080
+model_dir = 'models'
+ffmpeg = '/opt/homebrew/bin/ffmpeg'
+model_threads = 5
+beam = 4
+max_connections = 32
+max_inference = 2
+
+# 示例支持两小时音频。按实际码率与本机资源调整文件上限。
+[http]
+max_file_bytes = 250_000_000   # 文件字节上限，另加表单预算
+form_overhead_bytes = 16384
+max_header_bytes = 131072
+max_parts = 8
+max_part_header_bytes = 4095
+max_field_bytes = 127
+max_audio_seconds = 7200
+header_timeout_seconds = 10
+body_timeout_seconds = 300
+idle_timeout_seconds = 60
+processing_timeout_seconds = 1800
+
+[ws]
+max_session_seconds = 10_800   # 三小时
+max_audio_seconds = 7200
+idle_timeout_seconds = 60
+processing_timeout_seconds = 90
+max_message_bytes = 65535

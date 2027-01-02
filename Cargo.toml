@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "tinyasr is a lightweight speech recognition library and collection of quantized INT4 models bringing competitive, multilingual ASR accuracy at a tiny download size (~30–38 MiB per model) for 75 languages to every device — mobile, desktop, and browser (WebAssembly)."
 keywords = ["speech-to-text", "asr", "speech-recognition", "transcription", "audio"]
 repository = "https://github.com/dkaraush/tinyasr"
-include = ["src/**", "include/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["src/**", "include/**", "Cargo.toml", "README.md", "server.example.toml", "LICENSE"]
 readme = "README.md"
 
 [lib]
@@ -17,9 +17,10 @@ default = ["std"]
 std = []
 c-api = []
 
-server = ["std", "dep:axum", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:base64", "dep:tempfile"]
+server = ["std", "dep:axum", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:base64", "dep:tempfile", "dep:toml"]
 
 [dependencies]
+toml = { version = "1.2", optional = true, default-features = false, features = ["std", "parse", "serde"] }
 axum = { version = "0.8.9", optional = true, default-features = false, features = ["http1", "ws", "multipart"] }
 tokio = { version = "1", optional = true, features = ["rt", "net", "sync", "time", "process", "io-util", "signal", "macros"] }
 hyper = { version = "1", optional = true, features = ["server", "http1"] }

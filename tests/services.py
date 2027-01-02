@@ -4,8 +4,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+from serve_config import config
 import select
-import shutil
 import signal
 import socket
 import subprocess as sp
@@ -178,11 +178,10 @@ def rpc(root):
 
 
 def http_api(root, pcm):
-    tools = root/"tools"
-    tools.mkdir()
-    (tools/"ffmpeg").symlink_to(shutil.which("ffmpeg"))
-    env = dict(os.environ, PATH=str(tools))
-    with sp.Popen([BIN, "serve", "--port", "0"], stderr=PIPE, env=env) as p, contextlib.ExitStack() as cleanup:
+    path = config(root, http_max_file_bytes=25000000, http_max_audio_seconds=600,
+                  ws_max_session_seconds=660, ws_max_audio_seconds=600, ws_idle_timeout_seconds=10)
+    env = dict(os.environ, PATH="/missing")
+    with sp.Popen([BIN, "serve", "--config", path], stderr=PIPE, env=env) as p, contextlib.ExitStack() as cleanup:
         cleanup.callback(p.terminate)
         port = int(p.stderr.readline().split(b":")[-1])
 

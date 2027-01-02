@@ -4,7 +4,7 @@
 
 ## 构建与试跑
 
-在仓库根目录执行。默认模型目录为 `$HOME/tinyasr/models`，也可设置 `TINYASR_MODEL_DIR` 或传入优先级更高的 `--model-dir 目录`。目录中需要 `zh.tzf`、`silero_vad.onnx`。有 `tinypar.tpar` 时自动换行和分段，缺少时会提示并继续。
+在仓库根目录执行。除 serve 外，默认模型目录为 `$HOME/tinyasr/models`，也可设置 `TINYASR_MODEL_DIR` 或传入优先级更高的 `--model-dir 目录`。目录中需要 `zh.tzf`、`silero_vad.onnx`。有 `tinypar.tpar` 时自动换行和分段，缺少时会提示并继续。
 
 ```sh
 cargo test --features server
@@ -15,19 +15,20 @@ cargo build --offline --release --features server --bin tinyasr
 
 ## 安装与回退
 
-以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。只替换指向上一版程序的链接，遇到其他已有文件会停止。
+以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。脚本给新版服务写入独立配置，假设 ffmpeg 位于 `/opt/homebrew/bin/ffmpeg`，模型在 `$HOME/tinyasr/models`。使用前按实际位置核对。只替换指向上一版程序的链接，遇到其他已有文件会停止。
 
 ```sh
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v6"
+  dest="$HOME/tinyasr/cli-v7"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
+  sed "s|^model_dir = 'models'|model_dir = '../models'|" server.example.toml > "$dest/server.toml"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v5/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v6/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -39,11 +40,11 @@ cargo build --offline --release --features server --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v5/tinyasr"
+  test -x "$HOME/tinyasr/cli-v6/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v6/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v5/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v7/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v6/tinyasr" "$p"
   done
 )
 ```
@@ -70,7 +71,7 @@ tinyasr -- -开头的文件.wav
 
 ## 实时转写、HTTP 与 MCP
 
-三个入口复用当前二进制中的中文模型和渲染器。在 POSIX 上，serve 不调用 Python，listen 和 mcp 需要 Python 3.10+ 标准库。麦克风采集需要 ffmpeg，HTTP 与 MCP 文件解码需要 ffmpeg 支持 [fd 协议](https://ffmpeg.org/ffmpeg-protocols.html#fd)，可用 `ffmpeg -protocols` 确认。支持相同的 `--model-dir` 和环境变量，始终离线。serve 启动时加载一次只读模型，每个文件或实时流单独创建识别状态。时间戳由模型估计，不含 OCR、说话人分离或独立强制对齐。
+三个入口复用当前二进制中的中文模型和渲染器。在 POSIX 上，serve 不调用 Python，listen 和 mcp 需要 Python 3.10+ 标准库。麦克风采集需要 ffmpeg，HTTP 与 MCP 文件解码需要 ffmpeg 支持 [fd 协议](https://ffmpeg.org/ffmpeg-protocols.html#fd)，可用 `ffmpeg -protocols` 确认。listen 和 mcp 支持原有 `--model-dir` 和环境变量，serve 独立读文件。三个命令始终离线。serve 启动时加载一次只读模型，每个文件或实时流单独创建识别状态。时间戳由模型估计，不含 OCR、说话人分离或独立强制对齐。
 
 ### listen
 
@@ -87,9 +88,38 @@ ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --inpu
 
 ### serve
 
-服务依赖 [Axum 0.8](https://docs.rs/axum/0.8.9/axum/) 的 HTTP/1、multipart 和 WebSocket 功能，以及 [Tokio 1](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html) 的运行时、网络、定时器、信号、子进程和阻塞任务。Hyper 1 和 hyper-util 0.1 控制 HTTP/1 连接与读头超时，base64 0.22 校验握手，tempfile 3 创建匿名文件。推理不在异步线程运行。超时或断连时终止解码子进程，已经开始的同步模型调用在返回后释放名额。
+服务使用可选的 [toml 1.2](https://docs.rs/toml/1.2.3/toml/) 解析配置，只启用 std、parse 和 serde 功能。网络层依赖 [Axum 0.8](https://docs.rs/axum/0.8.9/axum/) 的 HTTP/1、multipart 和 WebSocket 功能，以及 [Tokio 1](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html) 的运行时、网络、定时器、信号、子进程和阻塞任务。Hyper 1 和 hyper-util 0.1 控制 HTTP/1 连接与读头超时，base64 0.22 校验握手，tempfile 3 创建匿名文件。推理不在异步线程运行。超时或断连时终止解码子进程，已经开始的同步模型调用在返回后释放名额。
 
-先运行 `tinyasr serve --port 8080`，在另一终端执行下列请求。仅绑定 IPv4 回环，不提供认证、跨域或公网服务。只在可信的单用户环境运行，其他本机进程也能请求。拒绝 Origin、非本机 Host、分块上传和客户端文件路径。HTTP 最多同时处理 32 个连接。上传和 WebSocket 合计最多两个任务，不排队，名额用完返回 503。每个流按顺序处理，每次只交付一条消息给阻塞线程。健康检查确认进程响应，不能证明推理成功。
+**迁移。** cli-v6 的 `serve --port 8080 --model-dir 目录` 改为在文件中填写 `port`、`model_dir`，再运行 `tinyasr serve --config 文件`。也接受 `--config=文件`。无参时只读实际二进制旁的 `server.toml`，从符号链接启动时取目标目录。不会查找当前目录、HOME、环境变量或内置默认值。除 `--help`、`-h` 外拒绝其他参数。配置改动需重启。回退至 cli-v6 后需恢复原启动参数。
+
+**准备配置。** 从[完整示例](server.example.toml)复制。假设已按前文准备模型，以下命令不会覆盖已有文件。ffmpeg 路径按本机实际位置修改。相对路径均以配置文件所在目录为准，不展开 `~` 或变量。配置能指定执行程序，只使用可信、不可被其他用户改写的文件。
+
+```sh
+cp -n server.example.toml "$HOME/tinyasr/server.toml"
+./target/release/tinyasr serve --config "$HOME/tinyasr/server.toml"
+```
+
+配置为 UTF-8 普通文件，最多 64 KiB。采用标准 TOML 语法，支持行尾注释、单引号字面字符串、双引号转义与整数分隔符。公共键放在文件开头，协议参数分别放在 `[http]` 和 `[ws]` 表中。下表用点号表示所属表，例如 `ws.idle_timeout_seconds` 对应 `[ws]` 下的 `idle_timeout_seconds`。24 个键均必填，拒绝未知表、重复键、未知键和类型错误。无效配置在监听前报错退出。
+
+| 配置项 | 取值和含义 |
+| --- | --- |
+| `host`、`port` | 仅 `'127.0.0.1'` 或 `'localhost'`，均绑定 127.0.0.1。端口 0 至 65535，0 表示由系统分配，实际地址打印至 stderr。 |
+| `model_dir`、`ffmpeg` | 已解压模型目录、可执行文件路径。服务不使用环境变量选择模型或从 PATH 搜索解码程序。 |
+| `model_threads`、`beam` | 共享模型线程数 1 至 16，束宽 1 至 8。示例分别为 5 和 4。 |
+| `max_connections`、`max_inference` | 连接 1 至 256，含升级后的流。推理名额 1 至 8，不超过连接数。连接满时关闭新连接，名额满时拒绝新上传或流并返回 503，不排队。 |
+| `http.max_file_bytes`、`http.form_overhead_bytes` | 文件 1 至 268435456 字节，表单额外预算 1024 至 65536 字节。两者之和是正文上限，乘推理名额不得超过 512 MiB。 |
+| `http.max_header_bytes`、`http.max_parts` | 请求头 8192 至 131072 字节，表单 2 至 8 部分。 |
+| `http.max_part_header_bytes`、`http.max_field_bytes` | 每部分头 128 至 4095 字节，单个普通文本字段 12 至 127 字节。 |
+| `http.header_timeout_seconds`、`http.body_timeout_seconds` | 读头 1 至 120 秒。读完请求头后，正文与表单解析另限 1 至 3600 秒。 |
+| `http.idle_timeout_seconds`、`http.processing_timeout_seconds` | 正文单次等待读取 1 至 3600 秒，不超过正文总时限。解析后解码与推理共 1 至 10800 秒。读头后外层总预算为正文、处理、空闲三项之和。 |
+| `http.max_audio_seconds`、`ws.max_audio_seconds` | 各自 1 至 7200 秒，按解码后样本数或累计输入 PCM 字节数计算。 |
+| `ws.max_session_seconds` | 升级后会话总时长 1 至 10800 秒。音频可加速发送，音频时长与会话时间独立。 |
+| `ws.idle_timeout_seconds`、`ws.processing_timeout_seconds` | 单次收发、单条消息推理各 1 至 3600 秒，均不得超过会话总时限。 |
+| `ws.max_message_bytes` | 帧和重组后的单条输入消息上限 6 至 65535 字节。 |
+
+示例同时接收 32 个连接、2 个识别任务，HTTP 单文件 250,000,000 字节，两种协议各允许 2 小时音频，WebSocket 总时长 3 小时，空闲 60 秒。两小时单声道 16 kHz s16le 约 230.4 MB，加容器头后仍须满足文件上限。HTTP 先缓冲有界表单，解析可能产生副本，落入匿名文件后按秒流式解码，推理通道只排一块。512 MiB 约束仅计在途表单预算，进程还需模型、解码、预览和结果内存。按可用内存降低并发或文件上限。协议采样率、容器和 fd 白名单等安全限制固定。
+
+在另一终端执行下列请求。仅绑定 IPv4 回环，不提供认证、跨域或公网服务。只在可信的单用户环境运行，其他本机进程也能请求。拒绝 Origin、非本机 Host、分块上传和客户端文件路径。健康检查确认进程响应，不能证明推理成功。
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -97,9 +127,9 @@ curl -fsS http://127.0.0.1:8080/v1/models
 curl -fsS -H 'Expect:' http://127.0.0.1:8080/v1/audio/transcriptions -F model=tinyasr-zh -F file=@课程.mp4 -F language=zh -F response_format=verbose_json -F 'timestamp_granularities[]=word'
 ```
 
-按 [OpenAI 转写接口](https://platform.openai.com/docs/api-reference/audio/createTranscription) 和[模型列表](https://platform.openai.com/docs/api-reference/models/list)实现常用子集。multipart 需 file、model，兼容别名 whisper-1，实际仍跑本地中文模型。language 仅 zh，response_format 支持 json（默认，仅 text）、text、verbose_json（秒级时间，可选 word 和 segment）、srt、vtt。未实现 prompt、翻译、SSE 和云模型特有字段。未知参数返回错误。请求头限 10 秒，头和正文共 15 秒，空闲上限 10 秒。拒绝 Expect 握手（417），大文件用上例的空 Expect 头。上传文件上限 25,000,000 字节，表单总长最多再加 16,384 字节。解码和推理共限 90 秒，解码音频不超过 600 秒。文件名忽略，临时文件通过描述符交给 ffmpeg，只开放 fd 协议和常见媒体容器，结束自动清理。
+按 [OpenAI 转写接口](https://platform.openai.com/docs/api-reference/audio/createTranscription) 和[模型列表](https://platform.openai.com/docs/api-reference/models/list)实现常用子集。multipart 需 file、model，兼容别名 whisper-1，实际仍跑本地中文模型。language 仅 zh，response_format 支持 json（默认，仅 text）、text、verbose_json（秒级时间，可选 word 和 segment）、srt、vtt。未实现 prompt、翻译、SSE 和云模型特有字段。未知参数返回错误。拒绝 Expect 握手（417），大文件用上例的空 Expect 头。文件名忽略，临时文件通过描述符交给 ffmpeg，只开放 fd 协议和常见媒体容器，结束自动清理。
 
-实时端点 `ws://127.0.0.1:8080/v1/audio/stream` 是自定义 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) 子集，供非浏览器客户端使用。按顺序发送带掩码的二进制消息（单帧及重组后的消息均至多 65535 字节，不支持压缩），PCM 与 listen 相同。最后发送文本帧 `finish`，读取逐帧 JSON 快照和 final，服务端随后关闭。直接关闭表示取消。总连接上限 660 秒，音频上限 600 秒。见下方可执行客户端测试。
+实时端点 `ws://127.0.0.1:8080/v1/audio/stream` 是自定义 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) 子集，供非浏览器客户端使用。按顺序发送带掩码的二进制消息（单帧及重组后的消息均受 `ws.max_message_bytes` 限制，不支持压缩），PCM 与 listen 相同。最后发送文本帧 `finish`，读取逐帧 JSON 快照和 final，服务端随后关闭。直接关闭表示取消。超限或超时会关闭会话。见下方可执行客户端测试。
 
 ### mcp
 
@@ -122,7 +152,7 @@ JSON
 | confidence | path，返回原文及离线评分报告 |
 | correct | path、rules（最多 4096 字符的 TSV 字符串，如 `auto\t语音转鞋\t语音转写`），沿用下文风险审核，返回原文、记录和结果 |
 
-仅指定专用媒体目录。路径必须相对该目录，拒绝隐藏项、符号链接、非普通文件及未列出的扩展名。不会写回原文件，不接收外部配置、命令、URL 或输出路径。与下文用于检索的 MCP 客户端分开。HTTP 和 MCP 每文件至多 600 秒、25,000,000 字节，单文件处理限时 90 秒，MCP 整次工具调用限时 120 秒。按顺序处理，超时终止工作进程。服务不适合暴露给不可信网络。
+仅指定专用媒体目录。路径必须相对该目录，拒绝隐藏项、符号链接、非普通文件及未列出的扩展名。不会写回原文件，不接收外部配置、命令、URL 或输出路径。与下文用于检索的 MCP 客户端分开。MCP 每文件至多 600 秒、25,000,000 字节，单文件处理限时 90 秒，MCP 整次工具调用限时 120 秒。按顺序处理，超时终止工作进程。服务不适合暴露给不可信网络。
 
 ### 本机可运行示例
 
@@ -130,7 +160,8 @@ JSON
 
 ```sh
 cargo build --offline --release --features server --bin tinyasr
-python3 tests/services.py target/release/tinyasr
+python3 -B tests/services.py target/release/tinyasr
+python3 -B tests/serve_config.py target/release/tinyasr
 ```
 
 ## 直接检索配置

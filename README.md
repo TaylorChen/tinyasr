@@ -12,14 +12,27 @@
 ## 实时转写和本地服务
 
 - `tinyasr listen` 请求默认麦克风，Ctrl+C 停止。回放文件可用 `ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format json`。每条预览替换上一条，最终只保留 final。
-- `tinyasr serve` 仅监听 127.0.0.1:8080，支持健康检查、模型列表、OpenAI 常用 multipart 转写格式和自定义 WebSocket 实时转写。
+- `tinyasr serve --config 文件` 仅监听 IPv4 回环，示例端口为 8080，支持健康检查、模型列表、OpenAI 常用 multipart 转写格式和自定义 WebSocket 实时转写。
 - `tinyasr mcp --root 录音目录` 通过 stdio 提供单文件、批量、字幕、置信度和本地词表纠错五个工具。
 
-在 POSIX 上，`serve` 由 Rust Axum 和 Tokio 提供，启动时加载一次模型，HTTP 与 WebSocket 共用两个识别名额，满载返回 503。服务运行无需 Python。仅 HTTP 文件解码需要支持 fd 的 ffmpeg。另两个入口 `listen` 和 `mcp` 仍使用 Python 3.10+ 标准库，麦克风采集需要 ffmpeg，MCP 解码也需要 fd。默认离线，单段最多十分钟。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
+在 POSIX 上，`serve` 由 Rust Axum 和 Tokio 提供，启动时加载一次模型，HTTP 与 WebSocket 共用配置指定的识别名额，满载返回 503。服务运行无需 Python。仅 HTTP 文件解码需要支持 fd 的 ffmpeg。另两个入口 `listen` 和 `mcp` 仍使用 Python 3.10+ 标准库，麦克风采集需要 ffmpeg，MCP 解码也需要 fd。默认离线。listen 和 MCP 单段最多十分钟，serve 的 HTTP 和 WebSocket 音频上限分别配置。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
+
+### 从 cli-v6 迁移服务
+
+新版只接受 `serve --config 文件` 或帮助。无参数时读实际可执行文件旁的 `server.toml`。删除启动脚本中的 `--port` 和 `--model-dir`，改填文件里的 `port` 和 `model_dir`。使用标准 TOML，HTTP 与 WebSocket 参数分别位于 `[http]` 和 `[ws]` 表，启动时校验全部必填字段。环境变量不能覆盖服务参数。其他命令不变。
+
+先按下文构建。在仓库根目录执行下列命令，假设模型在 `$HOME/tinyasr/models`，ffmpeg 在 `/opt/homebrew/bin/ffmpeg`。其他位置请先编辑配置。只加载可信文件，因为其中指定了解码程序。
+
+```sh
+cp -n server.example.toml "$HOME/tinyasr/server.toml"
+./target/release/tinyasr serve --config "$HOME/tinyasr/server.toml"
+```
+
+[示例配置](server.example.toml) 允许 2 小时音频、3 小时 WebSocket 会话、60 秒空闲，单文件仍受 250,000,000 字节限制。请按可用内存和音频码率调整。[配置范围与回退方法](CLI.zh-CN.md#serve)
 
 ## 快速开始
 
-需要支持 edition 2024 的 Rust/Cargo、PATH 中的 ffmpeg 和本地模型。将 `zh.tzf`、`silero_vad.onnx` 放在 `$HOME/tinyasr/models`，也可指定 `--model-dir`。同目录有 `tinypar.tpar` 时自动分段。CLI 不下载模型。详见[安装两个命令、输出规则和回退步骤](CLI.zh-CN.md)。
+需要支持 edition 2024 的 Rust/Cargo、PATH 中的 ffmpeg 和本地模型。将 `zh.tzf`、`silero_vad.onnx` 放在 `$HOME/tinyasr/models`，普通转写也可指定 `--model-dir`。同目录有 `tinypar.tpar` 时自动分段。CLI 不下载模型。详见[安装两个命令、输出规则和回退步骤](CLI.zh-CN.md)。
 
 在仓库根目录构建。首次准备模型时，可把仓库 models 目录下这三个同名 .gz 文件解压到上述目录（保留原压缩文件）。把示例文件和目录替换为自己的路径。
 
@@ -114,6 +127,7 @@ cargo test --features server --offline
 python3 tests/weknora.py
 python3 tests/direct.py
 python3 -B tests/confidence.py
+python3 -B tests/serve_config.py target/release/tinyasr
 ```
 
-Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。首次构建服务需联网获取 Cargo 依赖或提前准备缓存，之后可加 `--offline`。默认库与不含服务的 CLI 构建不启用这些可选依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。
+Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。服务通过可选的 `toml` 依赖读取配置。首次构建服务需联网获取 Cargo 依赖或提前准备缓存，之后可加 `--offline`。默认库与不含服务的 CLI 构建不启用这些可选依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。
