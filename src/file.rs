@@ -27,6 +27,16 @@ const LEAD: usize = 25;
 /// Maximum left context frames a subsequent piece may request (4 s).
 const MAX_CTX: usize = (4 * SR / FR) as usize;
 
+/// Original decoder evidence. Several output units may share a sequence number.
+#[derive(Clone, Debug)]
+pub struct Emission {
+    pub sequence: usize,
+    pub id: u32,
+    pub frame: u32,
+    pub piece: String,
+    pub logp: f32,
+}
+
 /// Recognition of a recording fed in chunks; pull decoded pieces with [`Self::next`] (or `Iterator`).
 pub struct Transcription<'m> {
     m: &'m Models,
@@ -49,9 +59,21 @@ pub struct Transcription<'m> {
     pending: alloc::collections::VecDeque<Vec<Word>>, // multi-piece lookahead (~4 pieces) when tinypar is bound
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing
     eof: bool,
+    trace: Option<Vec<Vec<Emission>>>,
+    sequence: usize,
 }
 
 impl<'m> Transcription<'m> {
+    /// Enable before feeding audio. Read after exhausting the iterator (includes lookahead).
+    pub fn enable_trace(&mut self) {
+        self.trace = Some(Vec::new());
+    }
+
+    /// One entry per non-whitespace output word. Empty means no reliable alignment.
+    pub fn take_trace(&mut self) -> Option<Vec<Vec<Emission>>> {
+        self.trace.take()
+    }
+
     /// Start a chunked full-context transcription. Feed 16 kHz mono audio with [`Self::push`], call [`Self::finish`]
     /// at end-of-audio, and pull decoded pieces via [`Iterator::next`].
     /// `lang`: the one language to recognize in, as for [`crate::Session::new`] (a list is an error: choose with
@@ -64,7 +86,7 @@ impl<'m> Transcription<'m> {
             vad: VadState::new(), vad_in: false, vad_done: 0,
             lang, beam: beam.max(1), open0: 0, ctx: 0, eou_tried_to: 0, ended: true, last_end: 0.0,
             para: crate::tinypar::ParaState::new(), pending: alloc::collections::VecDeque::new(),
-            ctx_graph: None, eof: false,
+            ctx_graph: None, eof: false, trace: None, sequence: 0,
         })
     }
 
@@ -204,10 +226,27 @@ impl<'m> Transcription<'m> {
     }
 
     /// The words out, timed by [`spans`] from the last word given out.
-    fn out(&mut self, ws: &[W]) -> Vec<Word> {
+    fn out(&mut self, ws: &[W], decoded: &[Token]) -> Vec<Word> {
         let vf = &self.vf;
         let base = self.base_frame;
-        let ws = units(ws.to_vec(), self.m.asr.langs[self.lang].units); // Khmer syllables, Chinese characters
+        let mode = self.m.asr.langs[self.lang].units;
+        let ws = if let Some(trace) = &mut self.trace {
+            let tokens: Vec<_> = decoded.iter().filter(|k| k.id != crate::text::EOU_TOKEN).collect();
+            let mut output = Vec::new();
+            for word in ws {
+                let parts = units(alloc::vec![word.clone()], mode);
+                let raw = tokens[word.first..word.first + word.ts.len()].iter().map(|k| {
+                    self.sequence += 1;
+                    Emission { sequence: self.sequence, id: k.id, frame: k.frame, logp: k.logp,
+                        piece: self.m.asr.pieces.get(k.id as usize).cloned().unwrap_or_default() }
+                }).collect::<Vec<_>>();
+                align(&raw, &parts, trace);
+                output.extend(parts);
+            }
+            output
+        } else {
+            units(ws.to_vec(), mode)
+        }; // Khmer syllables, Chinese characters
         let sp = spans(&ws, self.last_end, |f| usize::try_from(f).ok().and_then(|i| i.checked_sub(base)).and_then(|i| vf.get(i).copied()));
         if let Some(&(_, e)) = sp.last() {
             self.last_end = e as f64;
@@ -396,7 +435,7 @@ impl Transcription<'_> {
             if self.ended {
                 ws[0].w = cap(&ws[0].w);
             }
-            let out = self.out(&balance_quotes(ws));
+            let out = self.out(&balance_quotes(ws), &tk);
             self.open0 = next;
             self.ctx = ctx;
             self.eou_tried_to = 0;
@@ -410,4 +449,49 @@ impl Transcription<'_> {
 /// Frame halfway between word j and j + 1.
 fn cut(ws: &[W], j: usize) -> usize {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
+}
+
+// Align lexical characters independently of quote normalization and generated end marks.
+// Preserve punctuation-only emissions for audit, never assign them a lexical score.
+fn align(raw: &[Emission], parts: &[W], trace: &mut Vec<Vec<Emission>>) {
+    let lexical = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let valid = raw.iter().map(|e| lexical(&e.piece)).collect::<String>()
+        == parts.iter().map(|w| lexical(&w.w)).collect::<String>();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    for e in raw {
+        let start = pos;
+        pos += lexical(&e.piece).len();
+        spans.push((start, pos, e));
+    }
+    let mut start = 0;
+    for w in parts.iter().filter(|w| !w.w.trim().is_empty()) {
+        let end = start + lexical(&w.w).len();
+        trace.push(if valid {
+            spans.iter().filter(|&&(a,b,_)| if a == b {
+                (a > start && a <= end) || (a == 0 && start == 0)
+            } else { a < end && b > start }).map(|&(_,_,e)| e.clone()).collect()
+        } else { Vec::new() });
+        start = end;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn trace_keeps_decoder_identity_across_cuts_and_units() {
+    let pieces = ["▁前", "中文", "▁hel", "lo", "！"].map(String::from);
+    let tk = [0, crate::text::EOU_TOKEN, 1, 2, 3, 4].map(|id| Token { id, frame: id, logp: -(id as f32) });
+    let ws = since(words(&pieces, &tk, 0.), 0.03);
+    assert_eq!(ws[0].first, 1);
+    let raw: Vec<_> = tk.iter().filter(|k| k.id != crate::text::EOU_TOKEN).enumerate()
+        .map(|(sequence,k)| Emission { sequence, id: k.id, frame: k.frame, piece: pieces[k.id as usize].clone(), logp: k.logp }).collect();
+    let mut trace = Vec::new();
+    for w in ws {
+        align(&raw[w.first..w.first+w.ts.len()], &units(alloc::vec![w], crate::model::Units::Char), &mut trace);
+    }
+    assert_eq!(trace.len(), 3);
+    assert_eq!(trace[0][0].sequence, trace[1][0].sequence);
+    assert_eq!(trace[2].iter().map(|e| e.logp).collect::<Vec<_>>(), [-2., -3., -4.]);
+    align(&raw, &[W { w: "错".into(), ..W::default() }], &mut trace);
+    assert!(trace.last().unwrap().is_empty());
 }

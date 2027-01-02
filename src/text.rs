@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::model::{LangInfo, Token, Units};
 
 /// A word with the times (s) of its first and last token; `tw`: of its last token with a letter or digit (the model
-/// often writes trailing punctuation only once it has heard the pause after it); `lp`: log-probability of the last
+/// often writes trailing punctuation only once it has heard the pause after it); `first`: index of the first non-EOU
 /// token; `ts`: each token's byte offset in `w` and time (for units inside a word, [`units`]); `join`: no space before
 /// it (a unit inside a word).
 #[derive(Clone, Debug, Default)]
@@ -17,7 +17,7 @@ pub struct W {
     pub t: f64,
     pub te: f64,
     pub tw: f64,
-    pub lp: f32,
+    pub first: usize,
     pub ts: Vec<(usize, f64)>,
     pub join: bool,
 }
@@ -28,7 +28,7 @@ pub const EOU_TOKEN: u32 = 12;
 /// Pieces -> words; "▁" starts a word, punctuation sticks to the word before. `t0`: time of frame 0 (s).
 pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
     let mut out: Vec<W> = Vec::new();
-    for k in tk.iter().filter(|k| k.id != EOU_TOKEN) {
+    for (index, k) in tk.iter().filter(|k| k.id != EOU_TOKEN).enumerate() {
         let p = pieces.get(k.id as usize).map_or("", |s| s.as_str());
         let t = t0 + k.frame as f64 * 0.04;
         match out.last_mut() {
@@ -39,9 +39,8 @@ pub fn words(pieces: &[String], tk: &[Token], t0: f64) -> Vec<W> {
                 if p.chars().any(char::is_alphanumeric) {
                     last.tw = t;
                 }
-                last.lp = k.logp;
             }
-            _ => out.push(W { w: p.replace('▁', ""), t, te: t, tw: t, lp: k.logp, ts: alloc::vec![(0, t)], join: false }),
+            _ => out.push(W { w: p.replace('▁', ""), t, te: t, tw: t, first: index, ts: alloc::vec![(0, t)], join: false }),
         }
     }
     out.retain(|w| !w.w.is_empty());
@@ -75,8 +74,8 @@ pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
                 && c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || p.is_some_and(unspaced)))
                 && p != Some('\u{17D2}') // a Khmer subscript follows
         })?;
-        let ts = w.ts.iter().filter(|x| x.0 >= b).map(|x| (x.0 - b, x.1)).collect();
-        Some(W { w: w.w[b..].into(), t, ts, join: true, ..w })
+        let ts: Vec<_> = w.ts.iter().filter(|x| x.0 >= b).map(|x| (x.0 - b, x.1)).collect();
+        Some(W { first: w.first + w.ts.len() - ts.len(), w: w.w[b..].into(), t, ts, join: true, ..w })
     };
     ws.into_iter().filter_map(cut).collect()
 }
@@ -157,7 +156,7 @@ fn khmer_units(ws: Vec<W>) -> Vec<W> {
             let (b0, b1) = (ch[x].0, ch[y - 1].0);
             let end = if y < ch.len() { ch[y].0 } else { w.w.len() };
             let (t, te) = (time(b0), time(b1));
-            out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
+            out.push(W { w: w.w[b0..end].into(), t, te, tw: te, first: w.first, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
         }
     }
     out
@@ -193,7 +192,7 @@ fn char_units(w: W, out: &mut Vec<W>) {
         let (b0, b1) = (ch[x].0, ch[y - 1].0);
         let end = if y < ch.len() { ch[y].0 } else { w.w.len() };
         let (t, te) = (time(b0), time(b1));
-        out.push(W { w: w.w[b0..end].into(), t, te, tw: te, lp: w.lp, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
+        out.push(W { w: w.w[b0..end].into(), t, te, tw: te, first: w.first, ts: alloc::vec![(0, t)], join: k > 0 || w.join });
     }
 }
 

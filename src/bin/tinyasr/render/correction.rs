@@ -9,6 +9,7 @@ use std::{
 #[derive(PartialEq, Eq)]
 struct Candidate {
     sentence: Option<usize>,
+    position: Option<usize>,
     term: String,
     suggestion: String,
     source: String,
@@ -47,6 +48,7 @@ impl Retriever for Glossary<'_> {
             }
             rules.push(Candidate {
                 sentence: None,
+                position: None,
                 term: term.into(),
                 suggestion: suggestion.into(),
                 source: format!("local:{}", i + 1),
@@ -63,6 +65,7 @@ struct Direct<'a> {
     config: Option<&'a Path>,
     kb: Option<&'a str>,
     sentences: String,
+    audit: &'a std::cell::RefCell<String>,
 }
 
 impl Retriever for Direct<'_> {
@@ -78,13 +81,13 @@ impl Retriever for Direct<'_> {
         let config = self.config.and_then(Path::to_str).unwrap_or("");
         let written = writeln!(
             child.stdin.take().unwrap(),
-            "[{}, {}, [{}]]",
+            "[{}, {}, {}]",
             quote(config),
             quote(self.kb.unwrap_or("")),
             self.sentences
         );
         let output = child.wait_with_output().map_err(|_| ERROR)?;
-        if written.is_err() || !output.status.success() {
+        if written.is_err() {
             return Err(ERROR);
         }
         let mut rules = Vec::new();
@@ -92,12 +95,21 @@ impl Retriever for Direct<'_> {
             .map_err(|_| ERROR)?
             .lines()
         {
+            if let Some(json) = line.strip_prefix("@audit\t") {
+                *self.audit.borrow_mut() = format!(",\"confidence\":{json}");
+                continue;
+            }
             let [index, term, suggestion, source, context, mode] =
                 line.split('\t').collect::<Vec<_>>()[..]
             else {
                 return Err(ERROR);
             };
+            let (index, position) = match index.split_once(':') {
+                Some((n, pos)) => (n, Some(pos.parse().map_err(|_| ERROR)?)),
+                None => (index, None),
+            };
             rules.push(Candidate {
+                position,
                 sentence: Some(index.parse().map_err(|_| ERROR)?),
                 term: term.into(),
                 suggestion: suggestion.into(),
@@ -105,6 +117,9 @@ impl Retriever for Direct<'_> {
                 context: context.into(),
                 approved: mode == "auto",
             });
+        }
+        if !output.status.success() {
+            return Err(ERROR);
         }
         Ok(rules)
     }
@@ -145,6 +160,7 @@ impl Retriever for WeKnora<'_> {
             };
             let item = Candidate {
                 sentence: None,
+                position: None,
                 term: term.into(),
                 suggestion: text.into(),
                 source: format!("weknora:{}:{id}", self.0),
@@ -186,7 +202,15 @@ fn hits<'a>(words: &[Token], rules: &'a [Candidate]) -> Vec<Hit<'a>> {
             {
                 continue;
             }
+            let mut cursor = 0;
             for i in 0..sentence.len() {
+                if i > 0 {
+                    cursor +=
+                        sentence[i - 1].text.chars().count() + sentence[i].before.chars().count();
+                }
+                if rule.position.is_some_and(|p| p != cursor) {
+                    continue;
+                }
                 let mut rest = rule.term.as_str();
                 for (j, w) in sentence[i..].iter().enumerate() {
                     if j > 0 && !w.before.is_empty() {
@@ -296,10 +320,13 @@ impl Document {
 
     pub(crate) fn correct(
         &mut self,
-        path: Option<&Path>,
-        kb: Option<&str>,
-        config: Option<&Path>,
+        options: &crate::Options,
+        trace: &[Vec<tinyasr::Emission>],
     ) -> String {
+        let path = options.kb.as_deref();
+        let kb = options.weknora.as_deref();
+        let config = options.config.as_deref();
+        let audit = std::cell::RefCell::new(String::new());
         let original = self.json();
         let remote = kb.map(WeKnora);
         let result = if let Some(path) = path {
@@ -313,8 +340,42 @@ impl Document {
                 .map(|s| quote(&join(s)))
                 .collect::<Vec<_>>()
                 .join(",");
+            let mut evidence = Vec::new();
+            if trace.len() == self.words.len() {
+                for group in trace {
+                    let tokens = group
+                        .iter()
+                        .map(|e| {
+                            let lp = if e.logp.is_finite() {
+                                f64::from(e.logp).to_string()
+                            } else {
+                                "null".into()
+                            };
+                            format!(
+                                "[{},{},{},{},{}]",
+                                e.sequence,
+                                e.id,
+                                e.frame,
+                                quote(&e.piece),
+                                lp
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    evidence.push(format!("[{}]", tokens.join(",")));
+                }
+            }
+            let lengths = self.sentences().map(|s| s.len()).collect::<Vec<_>>();
+            let number = |x: Option<f64>| x.map_or("null".into(), |v| v.to_string());
+            let sentences = format!(
+                r#" [ [{sentences}], {{"enabled":{},"threshold":{},"budget":{},"words":{original},"lengths":{lengths:?},"trace":[{}]}} ] "#,
+                options.confidence,
+                number(options.threshold),
+                number(options.budget.map(|b| b as f64)),
+                evidence.join(",")
+            );
             self.apply(
                 &Direct {
+                    audit: &audit,
                     config,
                     kb,
                     sentences,
@@ -329,7 +390,8 @@ impl Document {
                 (String::new(), quote(reason))
             }
         };
-        format!(r#"{{"original":{original},"error":{error},"records":[{records}]}}"#)
+        let extra = audit.into_inner();
+        format!(r#"{{"original":{original},"error":{error},"records":[{records}]{extra}}}"#)
     }
 }
 
@@ -344,6 +406,7 @@ mod tests {
                 .iter()
                 .map(|&(term, suggestion, context, approved)| Candidate {
                     sentence: None,
+                    position: None,
                     term: term.into(),
                     suggestion: suggestion.into(),
                     context: context.into(),

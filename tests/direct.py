@@ -165,6 +165,17 @@ def cli(name, args, error=False):
     assert all(k not in report.read_text()+str(p) for k in keys.values())
     data = json.loads(report.read_text())
     assert bool(data["error"]) == error and ("保留原文" in p.stderr) == error
+    if name.startswith("score-"):
+        audit = data["confidence"]
+        assert audit["http_requests"] == len(calls), (name, calls, audit["http_requests"])
+        assert audit["search_calls"] == len(audit["calls"]) == 1
+        assert audit["calls"][0]["query"] == "语音转写"
+        assert audit["calls"][0]["status"] == ("failed" if error else "hit")
+        assert not data["records"] if error else data["records"]
+        assert all(x["status"] == "review" for x in data["records"])
+        assert json.loads(next(f for f in out.glob("*.json") if f != report).read_text()) == data["original"]
+        print(name, audit["search_calls"], audit["http_requests"], flush=True)
+        return
     if error:
         assert not data["records"]
     elif name == "standalone":
@@ -270,7 +281,17 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
             print("CLI", name, "通过", flush=True)
         env["WEKNORA_URL"] = base
         cli("standalone", ["--weknora", "demo"])
+        for name in config["sources"]:
+            calls.clear()
+            opts = dict(config, enabled=[name], confidence=True, confidence_threshold=1, max_queries=1)
+            (root/"config.json").write_text(json.dumps(opts))
+            cli("score-"+name, args)
+        calls.clear()
+        score_args = ["--weknora", "demo", "--confidence-threshold", "1", "--max-queries", "1"]
+        cli("score-standalone", score_args)
+        calls.clear()
         fault = "auth"
+        cli("score-failed", score_args, True)
         cli("failed", args, True)
         for name in keys.keys() - {"embedding", "llm"}:
             (root/"config.json").write_text(json.dumps(dict(config, enabled=[name])))

@@ -27,6 +27,7 @@ FIELDS = {
 }
 HAN = re.compile(r"[一-鿿]{2,}")
 SECRETS = set()
+AUDIT = {}
 
 
 def require(ok):
@@ -83,6 +84,8 @@ def request(s, path, body, headers=None, method="POST"):
     cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     with contextlib.closing(cls(u.hostname, u.port, timeout=3)) as client:
         target = u.path.rstrip("/") + path if path else u.path or "/"
+        if AUDIT:
+            AUDIT["http_requests"] += 1
         client.request(method, target, None if body is None else json.dumps(body), h)
         r = client.getresponse()
         if method == "DELETE":
@@ -324,6 +327,105 @@ def core_foundation():
     return cf
 
 
+def plan(sentences, data, scope, threshold, budget, enabled, audit):
+    """按原始输出顺序记录证据，先扫描完整时间轴，再对唯一查询排序。"""
+    words = data["words"]["words"]
+    trace = data["trace"] or [[] for _ in words]
+    require(len(trace) == len(words) == sum(data["lengths"]))
+    tokens, units, summaries, regions = {}, [], [], []
+    audit.update(threshold=threshold, max_queries=budget, scope=scope, words=units,
+                 sentences=summaries, regions=regions, calls=[], http_requests=0)
+    for w, group in zip(words, trace):
+        ids = []
+        for seq, ident, frame, piece, lp in group:
+            p = math.exp(lp) if lp is not None and lp <= 0 else None
+            tokens[seq] = dict(sequence=seq, id=ident, frame=frame, piece=piece,
+                               logp=lp, probability=p, lexical=any(c.isalnum() for c in piece))
+            ids.append(seq)
+        scores = [tokens[k]["probability"] for k in ids if tokens[k]["lexical"]]
+        p = min(scores) if scores and None not in scores else None
+        units.append(dict(tokens=ids, probability=p, start_ms=w["start_ms"], end_ms=w["end_ms"]))
+    audit["tokens"] = list(tokens.values())
+    bins = [0]*10
+    for t in tokens.values():
+        if t["lexical"] and t["probability"] is not None:
+            bins[min(9, int(t["probability"]*10))] += 1
+    audit["lexical_histogram"] = bins
+    offset = 0
+    for n, length in enumerate(data["lengths"]):
+        group = units[offset:offset+length]
+        scores = [u["probability"] for u in group if u["probability"] is not None]
+        summaries.append(dict(probability=min(scores, default=None), missing=length-len(scores),
+                              first_word=offset, count=length))
+        cursor = 0
+        for j, unit in enumerate(group):
+            w = words[offset+j]
+            cursor += len(w["before"]) if j else 0
+            begin = cursor
+            cursor += len(w["text"])
+            p = unit["probability"]
+            if p is None or p >= threshold:
+                continue
+            if (regions and regions[-1]["sentence"] == n and j-regions[-1]["last"] <= 2
+                    and unit["start_ms"]-regions[-1]["end_ms"] <= 500):
+                r = regions[-1]
+            else:
+                r = dict(sentence=n, start_ms=unit["start_ms"], probability=p, low=[],
+                         reason="below_threshold")
+                regions.append(r)
+            r.update(last=j, end_ms=unit["end_ms"], probability=min(p, r["probability"]))
+            r["low"].append([begin, cursor, p])
+        offset += length
+
+    unique = {}
+    locations = collections.defaultdict(set)
+    for r in regions:
+        n = r["sentence"]
+        text = sentences[n]
+        choices = {}
+        def add(q, a, b, score):
+            choices[q] = min(score, choices.get(q, score))
+            locations[q].update((n, pos) for pos in range(a, b))
+        if scope == "keywords":
+            # 先沿常见提示词切开，保留与低分字相交的完整短语。
+            masked = re.sub("欢迎大家|今天|我们|学习|介绍|关于|使用|进行|非常|这个|的是|可以|需要",
+                            lambda m: " "*len(m[0]), text)
+            for m in HAN.finditer(masked):
+                for a, b, p in r["low"]:
+                    if m.start() >= b or m.end() <= a:
+                        continue
+                    size = min(4, len(m[0]))
+                    if m[0] == text.strip("，。！？ ") and size == len(m[0]):
+                        size -= 1
+                    if size >= 2:
+                        pos = max(m.start(), min(a-1, m.end()-size))
+                        q = text[pos:pos+size]
+                        add(q, a, b, p)
+        else:
+            first = n if scope == "sentence" else n//3*3
+            limit = 160 if scope == "sentence" else 480
+            context = text if scope == "sentence" else "".join(sentences[first:first+3])
+            base = sum(map(len, sentences[first:n]))
+            for a, b, p in r["low"]:
+                pos = max(0, min(base+a-limit//2, len(context)-limit))
+                q = context[pos:pos+limit]
+                if len(q) >= 2:
+                    add(q, a, b, p)
+        r["queries"] = list(choices)
+        if not choices:
+            r["skip"] = "no_context"
+        for q, score in choices.items():
+            if q not in unique or unique[q]["probability"] > score:
+                unique[q] = dict(query=q, probability=score, start_ms=r["start_ms"], sentence=n)
+    ranked = sorted(unique.values(), key=lambda x: (x["probability"], x["start_ms"]))
+    audit["queries"] = ranked
+    audit["duplicates"] = sum(len(r["queries"]) for r in regions)-len(ranked)
+    for i, item in enumerate(ranked):
+        item["status"] = "no_source" if not enabled else "budget" if i >= budget else "pending"
+    terms = [x["query"] for x in ranked if x["status"] == "pending"]
+    return terms, {point for q in terms for point in locations[q]}
+
+
 def queries(sentences, scope):
     seen = set()
     for i, text in enumerate(sentences):
@@ -370,12 +472,16 @@ def choose(llm, term, candidates):
     return candidates[int(answer)]
 
 
-def candidates(sentences, table, mode, llm):
+def candidates(sentences, table, mode, llm, allowed=None):
     calls = 0
     emitted = set()
     for n, sentence in enumerate(sentences):
-        for word in HAN.findall(sentence):
+        for match in HAN.finditer(sentence):
+            word = match[0]
             for i, char in enumerate(word):
+                position = match.start()+i
+                if allowed is not None and (n, position) not in allowed:
+                    continue
                 for a, b in WINDOWS:
                     if i < a or i+b >= len(word):
                         continue
@@ -390,10 +496,11 @@ def candidates(sentences, table, mode, llm):
                     if not matches:
                         continue
                     term = left+char+right
-                    if (n, term) in emitted:
+                    index = n if allowed is None else f"{n}:{position-a}"
+                    if (index, term) in emitted:
                         break
-                    emitted.add((n, term))
-                    if len(emitted) > 256:
+                    emitted.add((index, term))
+                    if allowed is None and len(emitted) > 256:
                         return
                     selected = None
                     if llm and 1 < len(matches) <= 8 and calls < 3:
@@ -405,7 +512,7 @@ def candidates(sentences, table, mode, llm):
                                      or (mode == "hybrid" and a+b == 3 and a and b)))
                         if selected == suggestion:
                             source += ":LLM推荐"
-                        yield n, term, suggestion, source, left or right, "auto" if auto else "review"
+                        yield index, term, suggestion, source, left or right, "auto" if auto else "review"
                     break
 
 
@@ -414,21 +521,44 @@ def timeout(*_):
 
 
 def run(config, kb, sentences):
+    data = {}
+    if len(sentences) == 2 and isinstance(sentences[1], dict):
+        sentences, data = sentences
     root = Path.cwd()
     if config:
         require(not kb)
         root = Path(config).resolve().parent
         opts = json.loads(read(Path(config), 65536), object_pairs_hook=unique)
-    else:
-        require(kb)
+    elif kb:
         opts = {"enabled": ["direct"], "sources": {"direct": dict(type="weknora",
                 url=os.environ["WEKNORA_URL"], key_env="WEKNORA_API_KEY", dataset=kb)}}
-    require(set(opts) <= {"enabled", "sources", "mode", "scope", "llm"})
+    else:
+        opts = {}
+    require(set(opts) <= {"enabled", "sources", "mode", "scope", "llm",
+                          "confidence", "confidence_threshold", "max_queries"})
+    flag = opts.get("confidence", False)
+    require(type(flag) is bool)
+    active = data.get("enabled") or flag or "confidence_threshold" in opts or "max_queries" in opts
+    if active and "enabled" not in opts and "sources" not in opts:
+        opts.update(enabled=[], sources={})
     enabled, sources = opts["enabled"], opts["sources"]
-    require(isinstance(enabled, list) and 1 <= len(enabled) <= 12
+    require(isinstance(enabled, list) and (1 <= len(enabled) <= 12 or (active and not enabled and not sources))
             and len(set(enabled)) == len(enabled))
     scope, mode = opts.get("scope", "keywords"), opts.get("mode", "review")
     require(scope in ("keywords", "sentence", "paragraph") and mode in ("review", "auto", "hybrid"))
+    allowed = None
+    if active:
+        threshold = opts.get("confidence_threshold", 0.7)
+        budget = opts.get("max_queries", 8)
+        require(type(threshold) in (int, float) and 0 <= threshold <= 1
+                and type(budget) is int and 0 <= budget <= 256)
+        if data["threshold"] is not None:
+            threshold = data["threshold"]
+        if data["budget"] is not None:
+            budget = data["budget"]
+        terms, allowed = plan(sentences, data, scope, threshold, budget, enabled, AUDIT)
+    else:
+        terms = list(queries(sentences, scope))
     llm = opts.get("llm")
     if llm is not None:
         validate(llm, True)
@@ -436,7 +566,8 @@ def run(config, kb, sentences):
         require(re.fullmatch("[a-zA-Z0-9_-]{1,48}", name))
         require("type" in sources[name] and sources[name]["type"] in LOCAL | set(FIELDS))
         validate(sources[name])
-    terms = list(queries(sentences, scope))
+    if active and not terms:
+        return
     results, embeddings = {}, {}
     for name in enabled:
         s = sources[name]
@@ -444,14 +575,20 @@ def run(config, kb, sentences):
             continue
         with provider(s, root, embeddings) as search:
             for q in terms:
-                for ident, content in search(q)[:3]:
+                if active:
+                    call = dict(source=name, query=q, status="failed")
+                    AUDIT["calls"].append(call)
+                rows = search(q)[:3]
+                for ident, content in rows:
                     require(type(ident) in (int, str) and isinstance(content, str))
                     ident = " ".join(str(ident).split())[:96]
                     require(ident and ident.isprintable() and content.strip())
                     results.setdefault(content[:160], f"{s['type']}:{name}:{ident}")
+                if active:
+                    call.update(status="hit" if rows else "miss", hits=len(rows))
     table = glossary((src, text) for text, src in results.items())
     output = []
-    for row in candidates(sentences, table, mode, llm):
+    for row in candidates(sentences, table, mode, llm, allowed):
         line = "\t".join(map(str, row))
         require(not any(key in line for key in SECRETS))
         output.append(line)
@@ -467,3 +604,12 @@ if __name__ == "__main__":
         run(*json.load(sys.stdin))
     except Exception:
         sys.exit(1)
+    finally:
+        if AUDIT:
+            signal.alarm(0)
+            AUDIT["search_calls"] = len(AUDIT["calls"])
+            attempted = {c["query"] for c in AUDIT["calls"]}
+            for item in AUDIT.get("queries", []):
+                if item["status"] == "pending":
+                    item["status"] = "searched" if item["query"] in attempted else "skipped_error"
+            print("@audit\t" + json.dumps(AUDIT, ensure_ascii=False, separators=(",", ":")))

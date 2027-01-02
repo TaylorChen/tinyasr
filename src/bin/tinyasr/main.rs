@@ -11,11 +11,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="用法：tinyasr [--format txt|md|srt|vtt|json|all] [--timestamps] [--model-dir 目录] 输入 [输出文件]
       tinyasr --batch 目录 [--format all] [--output-dir 目录]
 可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。单用 --weknora ID 或 --kb-config 配置.json 可直接检索。默认离线。
+可选 --confidence [--confidence-threshold 0.7] [--max-queries 8]，将原始概率与检索明细写入 corrections.json。
 默认在原目录生成同名 TXT，不覆盖已有文件。--timestamps 为 TXT 和 Markdown 添加句级时间。";
 const FORMATS: [&str; 5] = ["txt", "md", "srt", "vtt", "json"];
 
 #[derive(Default)]
 struct Options {
+    threshold: Option<f64>,
+    confidence: bool,
+    budget: Option<usize>,
     config: Option<PathBuf>,
     kb: Option<PathBuf>,
     weknora: Option<String>,
@@ -29,7 +33,7 @@ struct Options {
 
 impl Options {
     fn correction_enabled(&self) -> bool {
-        self.kb.is_some() || self.weknora.is_some() || self.config.is_some()
+        self.confidence || self.kb.is_some() || self.weknora.is_some() || self.config.is_some()
     }
 }
 
@@ -41,6 +45,23 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
     let mut args = args.peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--confidence" => o.confidence = true,
+            "--confidence-threshold" => {
+                let value = args.next().ok_or("缺少阈值")?.parse::<f64>()?;
+                if !(0.0..=1.0).contains(&value) {
+                    return Err("阈值应在 0 到 1 之间".into());
+                }
+                o.threshold = Some(value);
+                o.confidence = true;
+            }
+            "--max-queries" => {
+                let value = args.next().ok_or("缺少查询上限")?.parse::<usize>()?;
+                if value > 256 {
+                    return Err("查询上限应在 0 到 256 之间".into());
+                }
+                o.budget = Some(value);
+                o.confidence = true;
+            }
             "--format" => o.format = args.next().ok_or("缺少格式")?.to_lowercase(),
             "--model-dir" => o.models = Some(args.next().ok_or("缺少模型目录")?.into()),
             "--output-dir" => o.dir = Some(args.next().ok_or("缺少输出目录")?.into()),
@@ -76,6 +97,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
     }
     if o.config.is_some() && (o.kb.is_some() || o.weknora.is_some()) {
         return Err("--kb-config 与 --kb、--weknora 互斥".into());
+    }
+    if o.confidence && o.kb.is_some() {
+        return Err("置信度检索仅支持直接来源，不能与 TSV 规则合用".into());
     }
     Ok(o)
 }
@@ -123,8 +147,15 @@ fn inputs(o: &Options) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn recognize(models: &Models, path: &Path) -> Result<(Vec<Word>, u64)> {
+fn recognize(
+    models: &Models,
+    path: &Path,
+    capture: bool,
+) -> Result<(Vec<Word>, u64, Vec<Vec<tinyasr::Emission>>)> {
     let mut t = Transcription::new(models, "zh-Hans", 4)?;
+    if capture {
+        t.enable_trace();
+    }
     let mut child = Command::new("ffmpeg")
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
@@ -170,8 +201,12 @@ fn recognize(models: &Models, path: &Path) -> Result<(Vec<Word>, u64)> {
         return Err("ffmpeg 解码失败，请检查音轨".into());
     }
     t.finish();
-    words.extend(t.flatten());
-    Ok((words, count * 1000 / tinyasr::SAMPLE_RATE as u64))
+    words.extend(t.by_ref().flatten());
+    Ok((
+        words,
+        count * 1000 / tinyasr::SAMPLE_RATE as u64,
+        t.take_trace().unwrap_or_default(),
+    ))
 }
 
 fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
@@ -205,11 +240,10 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
         outputs.push(("report", path));
     }
     eprintln!("正在识别 {}", input.display());
-    let (words, duration) = recognize(models, input)?;
+    let (words, duration, trace) =
+        recognize(models, input, o.correction_enabled() && o.kb.is_none())?;
     let mut doc = render::Document::new(words, duration)?;
-    let report = o
-        .correction_enabled()
-        .then(|| doc.correct(o.kb.as_deref(), o.weknora.as_deref(), o.config.as_deref()));
+    let report = o.correction_enabled().then(|| doc.correct(o, &trace));
 
     let mut created = Vec::new();
     for (fmt, path) in &outputs {
@@ -334,4 +368,25 @@ mod tests {
             assert!(options(s).is_err(), "{s}");
         }
     }
+}
+
+#[test]
+fn confidence_options() {
+    let parse_args = |s: &str| parse(s.split_whitespace().map(String::from));
+    for bad in [
+        "--confidence-threshold NaN",
+        "--confidence-threshold -0.1",
+        "--confidence-threshold 1.1",
+        "--max-queries 257",
+        "--max-queries -1",
+        "--confidence --kb x",
+    ] {
+        assert!(parse_args(&format!("a {bad}")).is_err());
+    }
+    assert!(!parse_args("a").unwrap().confidence);
+    assert!(
+        parse_args("a --max-queries 0 --confidence-threshold 1")
+            .unwrap()
+            .confidence
+    );
 }

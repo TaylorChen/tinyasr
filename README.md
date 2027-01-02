@@ -47,6 +47,17 @@ cargo build --release --offline --bin tinyasr
 - 默认 `mode: review`。可选 `auto` 或条件更严的 `hybrid`。按检索片段构造临时术语索引，结合邻字、文本相似度和拼音筛选。数字、单位、否定、风险标记和重叠候选受保护。误识别、多音字和不可信资料仍可能导致错误，重要内容请人工核对。
 - 每个输入另存 `*.corrections.json`，含原文、时间轴、来源、候选和处理状态。服务异常保留原文并告警。详见[配置、各服务协议、限制与测试](CLI.zh-CN.md#直接检索配置)。
 
+## 低分片段与按需检索
+
+在仓库根目录试跑以下命令。第一条离线生成原文和概率报告，第二条仅查询示例中的本地 JSON。需要 Python 3.9+ 标准库，无需安装 Python 包。
+
+```sh
+./target/release/tinyasr "课程.mp4" --confidence --output-dir 评分
+./target/release/tinyasr "课程.mp4" --confidence-threshold 0.7 --max-queries 8 --kb-config kb-examples/config.json --format all --output-dir 低分检索
+```
+
+打开输出目录里的 `课程.corrections.json`。先看 `confidence.regions` 的低分时间段，再看 `queries` 和 `calls` 核实为什么查、查了哪些来源、是否命中，最后检查 `records` 中的建议。0.7 只是实验起点，模型概率未经校准，不能当作识别正确率。只有严格低于阈值的词触发候选，检索命中不会直接授权替换。默认不联网，未启用评分时沿用原有流程。详见[配置和统计口径](CLI.zh-CN.md#置信度报告)。
+
 ## 离线 TSV 纠错
 
 默认不纠错、不联网。准备 UTF-8 词表，每行用制表符分隔模式、原词、建议和可选的同句关键词。空行和以 `#` 开头的行会跳过。以下仅用于演示，先在空目录中准备输出，已有文件不会被覆盖。
@@ -87,6 +98,7 @@ printf 'auto\t转鞋\t转写\t语音\nreview\t语音转写\t语音识别\n' > �
 cargo test --offline
 python3 tests/weknora.py
 python3 tests/direct.py
+python3 -B tests/confidence.py
 ```
 
-两项 Python 测试仅在本机回环地址模拟外部服务。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。CLI 不新增 Cargo 依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。
+Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。CLI 不新增 Cargo 依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。

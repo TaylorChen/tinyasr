@@ -21,13 +21,13 @@ cargo build --offline --release --bin tinyasr
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v3"
+  dest="$HOME/tinyasr/cli-v4"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v2/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v3/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -39,11 +39,11 @@ cargo build --offline --release --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v2/tinyasr"
+  test -x "$HOME/tinyasr/cli-v3/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v3/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v2/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v4/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v3/tinyasr" "$p"
   done
 )
 ```
@@ -113,7 +113,7 @@ JSON、CSV 单文件及 Wiki 合计各限 16 MiB，单篇 Markdown 限 2 MiB。�
 
 ### 纠错与外发范围
 
-- `scope` 默认 keywords，从常见提示词和标点切分的中文片段截取 2 至 4 字短词。sentence 每句最多 160 字，paragraph 按连续三句分组、最多 480 字。每文件按顺序至多 8 个去重查询，每来源每次最多取 3 条、各保留前 160 字。长文后段可能没有检索覆盖。短词也可能包含敏感信息。不会发送音频、路径和时间轴。
+- `scope` 默认 keywords，从常见提示词和标点切分的中文片段截取 2 至 4 字短词。sentence 每句最多 160 字，paragraph 按连续三句分组、最多 480 字。未启用评分时每文件按顺序至多 8 个去重查询，每来源每次最多取 3 条、各保留前 160 字。长文后段可能没有检索覆盖。短词也可能包含敏感信息。不会发送音频、路径和时间轴。
 - 相同片段保留首个来源。临时索引比较 2 至 4 字窗口，仅考虑相差一个汉字且读音相同，或四字中三字相同的候选。macOS 用 CoreFoundation 单字普通话读音，忽略声调，多音字可能出错。其他 Unix 上仅四字文本相似待审。需要 Python 3.9+，不需 pip，Windows 未支持。
 - `mode` 默认 review 全部待审。auto 仅接受唯一、同音、至少有两个匹配邻字的建议。hybrid 进一步要求四字窗口且差异字左右都有匹配。重叠冲突、数字单位、否定及风险词统一交由 Rust 保护。保护为启发式，服务返回的数据不能作为指令执行。自动模式仍可能误改，敏感场景请用 review。
 - 不配置 llm 时不调用模型消歧。需要时在顶层加入下列字段，另行设置密钥。兼容 [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 的 POST /v1/chat/completions，最多 3 次，只发送原短词及 2 至 8 个候选，返回值只能是候选下标。推荐项在来源末尾标注 LLM推荐，歧义保留人工复核。即使只选本地来源，加此字段也会允许发送这些短词和候选。
@@ -122,4 +122,26 @@ JSON、CSV 单文件及 Wiki 合计各限 16 MiB，单篇 Markdown 限 2 MiB。�
 {"llm":{"url":"https://llm.example.org","model":"demo","key_env":"TINYASR_LLM_KEY"}}
 ```
 
-- 单次套接字超时 3 秒，响应上限 256 KiB。每文件适配器约 25 秒，MCP 清理另留至多 4 秒。任一选中服务失败、格式异常、密钥回显或 LLM 越界时，丢弃本文件全部建议，保留原文并告警。报告可能包含原文、术语和资料 ID，请妥善存放。单文件最多处理 256 组句内短词。
+- 单次套接字超时 3 秒，响应上限 256 KiB。每文件适配器约 25 秒，MCP 清理另留至多 4 秒。任一选中服务失败、格式异常、密钥回显或 LLM 越界时，丢弃本文件全部建议，保留原文并告警。报告可能包含原文、术语和资料 ID，请妥善存放。未启用评分时单文件最多处理 256 组句内短词。
+
+## 置信度报告
+
+可用 [README 示例](README.md#低分片段与按需检索) 的命令，也可将以下 JSON 保存为独立文件，放在 `kb-examples/data.json` 旁边，使用 `--kb-config 文件名`。本例仅查询本地 JSON。批量时预算和记录按文件独立计算。
+
+```json
+{
+  "confidence": true,
+  "confidence_threshold": 0.7,
+  "max_queries": 8,
+  "enabled": ["json"],
+  "sources": {"json": {"type": "json", "path": "data.json"}}
+}
+```
+
+- `--confidence` 或 `confidence: true` 开启报告。指定阈值或预算也会开启，命令行数值优先。阈值为 0 到 1 的有限数，默认 0.7 仅供试验。预算为 0 到 256 的整数，默认 8，0 只评分。要完全关闭，请移除阈值、预算和开启标志。单用 `--confidence` 无需配置任何来源。TSV 词表及其远端参考流程不接受评分选项。
+- 所有直接来源和单用 `--weknora` 共享同一组查询。每个去重查询分别送到每个选中来源，预算限制唯一查询数。两个来源、预算 8 最多发起 16 次搜索，额外的向量化、MCP 协议请求及可选 LLM 请求另计。关键词限 2 至 4 个汉字，在低分位置附近截取，避开常用提示词，短句不整句发送。sentence 和 paragraph 会发送更大范围的文本，长文本窗口围绕触发位置选取，仍分别限 160 和 480 字。请先评估隐私风险。
+- 文件解码使用最终选中的路径，含束搜索丢字时的贪心回退。Rust 调用方可在 push 前调用 `Transcription::enable_trace()`，完整消费 push 和 finish 的迭代结果后用 `take_trace()` 读取，排除空白换行。已有 Word、迭代器输出与 C 接口保持原样。
+- 报告 `confidence.tokens` 按 sequence 标识每次发射，包含词表 id、原始 piece、映射回原音频的 40 毫秒帧号、logp 和 exp(logp)。只记录最终保留且能对齐的输出，排除 blank、EOU 和丢弃的左上下文。概率未经校准。纯标点及分词符不计入词分，后补标点没有模型分数。中英文混合或带标点的同一个 Token 不拆造概率。
+- `words` 与 original.words 顺序对应，tokens 引用 sequence。一个 Token 覆盖多个字时共享编号，多 Token 合词取有效文字 Token 的最低概率，缺失对齐、无文字或存在无效文字分数时为 null。sentences 给出首词下标、词数、缺失数和已知词分的最小值，全缺失为 null。lexical_histogram 按唯一有效文字 Token 计数，十档从 [0,0.1) 到 [0.9,1]。词句分用于发现风险，不能推算整句正确率。
+- 扫描全文，只有已知词分严格小于阈值才触发。同句低分词间隔不超过一个词且间隙不超过 500 毫秒时合并。regions 记录起止毫秒、句子索引、原因及 low 数组，每项依次为句内起始字符下标、结束下标（不含）和分数。索引从 0 开始。无可用上下文记 no_context。按查询去重，最低分优先，同分按时间，再执行预算。评分模式没有前 256 组短词截断。
+- queries 标出 searched、budget、no_source 或 skipped_error。calls 按来源给出 hit、miss 或 failed，search_calls 统计实际搜索尝试，http_requests 统计 HTTP 请求尝试，含辅助调用。只有实际查询覆盖的低分位置参与直接纠错，原有风险保护和 review 默认值保持不变。失败时检查顶层 error，保留原文。Python 不可用或配置解析失败时可能没有 confidence。报告含原文和查询，须按原始资料保管。
