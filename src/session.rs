@@ -285,9 +285,15 @@ impl<'m> Session<'m> {
         // stream tokens before that too, up to a word start (the words after it come out the same)
         let first = |t: &Token| t.frame as i64 * FR >= keep;
         let word = |t: &Token| self.m.asr.pieces.get(t.id as usize).is_some_and(|p| p.starts_with('▁'));
-        if let Some(j) = self.stoks.iter().position(first).and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j]))) {
-            self.stoks.drain(..j);
-            self.ntok = self.ntok.saturating_sub(j);
+        // 中文不一定有下一个 ▁，已提交区之外只需保留左上下文的 token。
+        let drop = if self.m.asr.langs[self.lang].units == crate::model::Units::Char {
+            self.stoks.iter().position(first).unwrap_or(self.stoks.len())
+        } else {
+            self.stoks.iter().position(first).and_then(|i| (1..=i).rev().find(|&j| word(&self.stoks[j]))).unwrap_or(0)
+        };
+        if drop != 0 {
+            self.stoks.drain(..drop);
+            self.ntok = self.ntok.saturating_sub(drop);
         }
     }
 
@@ -457,6 +463,13 @@ impl<'m> Session<'m> {
         self.trim();
     }
 
+    // 用输入帧决定中文长词的切分时机，避免负载改变自适应重解码间隔后，
+    // 相同音频在不同的窗口末尾生成不同的标点和词时间。
+    fn char_limit(&self) -> bool {
+        self.m.asr.langs[self.lang].units == crate::model::Units::Char
+            && self.pos - self.open0 + self.ctx_len >= CAP
+    }
+
     fn commit(&mut self, all: bool) {
         let ws = &self.open;
         let words = ws.len();
@@ -464,16 +477,29 @@ impl<'m> Session<'m> {
             self.freeze(ws.len(), self.pos, 0);
             return;
         }
-        let at = |j: usize| ((ws[j].te + ws[j + 1].t) / 2.0 * SR as f64).round() as i64;
+        let at = |ws: &[W], j: usize| ((ws[j].te + ws[j + 1].t) / 2.0 * SR as f64).round() as i64;
         if let Some(j) = sentence_cut(ws, &self.prev_ends, self.full_at as f64 / SR as f64, self.dec_len > CAP, &self.m.asr.langs[self.lang]) {
-            let cut = at(j);
+            let cut = at(ws, j);
             self.freeze(j + 1, cut, SR);
             return;
         }
+        // 无空格中文可能始终只产生一个 W。按 token 的时间切开，保留可修订的尾部。
+        if self.char_limit() {
+            if let Some((n, cut)) = token_cut(&mut self.open, self.open0, self.pos) {
+                self.freeze(n, cut, CTX);
+                return;
+            }
+            // 只有孤立旧词、后续仅有噪声时，也不能永远从该词开始重算。
+            if self.open.last().is_some_and(|w| w.te <= (self.pos - CTX) as f64 / SR as f64) {
+                self.freeze(words, self.pos - 2 * SR, CTX);
+                return;
+            }
+        }
+        let ws = &self.open;
         // no dot: when the re-decoded audio passes CAP, cut at the longest pause between words
         if self.dec_len > CAP && ws.len() > 1 {
             if let Some(j) = longest_pause(ws) {
-                let cut = at(j);
+                let cut = at(ws, j);
                 self.freeze(j + 1, cut, CTX);
             }
         }
@@ -631,7 +657,13 @@ impl<'m> Session<'m> {
         let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
         // not on the first moments of a sound: the model guesses whole words from 40 ms of it
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
-        if should_redecode(
+        let boundary = self.char_limit() && self.full_at < self.open0 + CAP - self.ctx_len;
+        if boundary && !self.spoke && !self.full_dirty && self.open.is_empty() {
+            // 长时间无语音只保留压缩所需的一秒前导和左上下文。
+            self.open0 = self.pos - SR;
+            self.ctx_len = 0;
+            self.trim();
+        } else if boundary || should_redecode(
             self.full_dirty,
             onset,
             self.pos - self.open0,
@@ -716,6 +748,42 @@ fn sentence_cut(ws: &[W], prev: &[(f64, String)], heard: f64, past_cap: bool, la
     if past_cap { ends.find(sure) } else { ends.next().filter(sure) }
 }
 
+// 优先在距当前 2 至 8 秒处找较长间隙。相同时间的 token 不拆开。
+fn token_cut(ws: &mut Vec<W>, start: i64, pos: i64) -> Option<(usize, i64)> {
+    let sample = |t: f64| (t * SR as f64).round() as i64;
+    let mut best = None;
+    for (i, w) in ws.iter().enumerate() {
+        for (j, &(byte, t)) in w.ts.iter().enumerate() {
+            let left = if j == 0 {
+                if i == 0 { continue; }
+                ws[i - 1].te
+            } else {
+                if byte == 0 || !crate::text::token_boundary(&w.w, byte) { continue; }
+                w.ts[j - 1].1
+            };
+            let gap = sample(t) - sample(left);
+            let cut = sample(left) + gap / 2;
+            if gap < FR || cut < start + CTX || sample(t) > pos - 2 * SR { continue; }
+            let rank = (cut >= pos - 8 * SR, gap, cut);
+            if best.is_none_or(|(r, _, _)| rank > r) { best = Some((rank, i, j)); }
+        }
+    }
+    let ((_, _, cut), i, j) = best?;
+    if j == 0 { return Some((i, cut)); }
+    let w = &mut ws[i];
+    let (byte, t) = w.ts[j];
+    let mut ts = w.ts.split_off(j);
+    for (offset, _) in &mut ts { *offset -= byte; }
+    let tail = W { w: w.w.split_off(byte), first: w.first + j, t, te: w.te, tw: w.tw.max(t), ts, join: true };
+    w.te = w.ts[j - 1].1;
+    w.tw = w.ts.iter().enumerate().rev().find_map(|(k, &(b, time))| {
+        let end = w.ts.get(k + 1).map_or(w.w.len(), |x| x.0);
+        w.w[b..end].chars().any(char::is_alphanumeric).then_some(time)
+    }).unwrap_or(w.te);
+    ws.insert(i + 1, tail);
+    Some((i + 1, cut))
+}
+
 /// Index j of the longest gap between word j and j + 1.
 pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     let mut best = None;
@@ -752,6 +820,39 @@ fn keep_open_word(w: &W, cut: f64, last_frozen: &[(f64, String)]) -> bool {
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    #[test]
+    fn timed_cut_preserves_token_indices_and_replay() {
+        let pieces = ["▁前", "中文", "。", "边界", "后", "续"].map(String::from);
+        let tk = [0, 1, 2, 3, 4, 5].map(|id| Token {
+            id, frame: [0, 315, 315, 360, 360, 480][id as usize], logp: -(id as f32),
+        });
+        let original = words(&pieces, &tk, 0.);
+        let mut ws = original.clone();
+        let (n, cut) = token_cut(&mut ws, 0, 20 * SR).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!((&*ws[0].w, &*ws[1].w), ("前中文。", "边界后续"));
+        assert!(ws[1].join);
+        assert_eq!(ws[0].ts.len(), 3);
+        assert_eq!(ws[1].ts[0].0, 0);
+        assert_eq!(ws[1].first, 3);
+        assert_eq!(tk[ws[1].first].logp, -3.);
+        let replay = since(original, cut as f64 / SR as f64 - 0.02);
+        assert_eq!(replay[0].ts, ws[1].ts);
+        assert_eq!(replay[0].w, ws[1].w);
+        assert_eq!(replay[0].first, ws[1].first);
+    }
+
+    #[test]
+    fn no_cut_inside_same_frame_numeric_run_or_fresh_tail() {
+        let pieces = ["▁甲", "乙", "12", "34", "新"].map(String::from);
+        let tk = [0, 1, 2, 3, 4].map(|id| Token {
+            id, frame: [300, 300, 300, 360, 490][id as usize], logp: 0.,
+        });
+        let mut ws = words(&pieces, &tk, 0.);
+        assert_eq!(token_cut(&mut ws, 0, 20 * SR), None);
+        assert_eq!(ws[0].w, "甲乙1234新");
+    }
 
     /// An unsure last sentence end holds the cut back, but not past CAP: then the last sure one is taken.
     #[test]
@@ -857,4 +958,31 @@ mod tests {
         let frozen = vec![(5.0, norm("Am"))];
         assert!(!keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
     }
+}
+
+#[cfg(all(test, feature = "std"))]
+#[test]
+#[ignore = "需要本地中文模型与连续语音 PCM"]
+fn continuous_chinese_advances_before_finish() {
+    use std::{env, fs, path::PathBuf};
+    let dir = PathBuf::from(env::var_os("TINYASR_MODEL_DIR").unwrap());
+    let mut models = Models::load_file(dir.join("zh.tzf"), dir.join("silero_vad.onnx")).unwrap();
+    models.set_threads(5);
+    let pcm = fs::read(env::var_os("TINYASR_TEST_PCM").unwrap()).unwrap();
+    let mut session = Session::new(&models, "zh-Hans", Options::default()).unwrap();
+    let mut committed = 0;
+    let mut longest = 0;
+    let mut retained = 0;
+    for chunk in pcm.chunks(3200) {
+        let samples = chunk.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.).collect::<Vec<_>>();
+        for event in session.push(&samples) {
+            if let Event::Commit(ws) = event { committed += ws.len(); }
+        }
+        longest = longest.max(session.dec_len);
+        retained = retained.max(session.aud.len());
+        assert!(session.pos - session.open0 <= CAP + SR, "pos={} open0={} words={}", session.pos, session.open0, session.open.len());
+    }
+    assert!(committed > 0 && session.open0 > 0);
+    assert!(longest <= CAP + SR && retained <= (CAP + CTX + SR) as usize);
+    eprintln!("最大重解码窗口 {} ms，最大保留音频 {} ms，提交 {} 个单元", longest/16, retained/16, committed);
 }

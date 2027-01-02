@@ -15,24 +15,24 @@ cargo build --offline --release --features server --bin tinyasr
 
 ## 安装与回退
 
-以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。脚本复制 cli-v7 的配置，旧文件保留。若无旧配置则使用示例，假设 ffmpeg 位于 `/opt/homebrew/bin/ffmpeg`，模型在 `$HOME/tinyasr/models`。使用前按实际位置核对。只替换指向上一版程序的链接，遇到其他已有文件会停止。
+以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。脚本复制 cli-v8 的配置，旧文件保留。若无旧配置则使用示例，假设 ffmpeg 位于 `/opt/homebrew/bin/ffmpeg`，模型在 `$HOME/tinyasr/models`。使用前按实际位置核对。只替换指向上一版程序的链接，遇到其他已有文件会停止。
 
 ```sh
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v8"
+  dest="$HOME/tinyasr/cli-v9"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
-  if [ -f "$HOME/tinyasr/cli-v7/server.toml" ]; then
-    cp "$HOME/tinyasr/cli-v7/server.toml" "$dest/server.toml"
+  if [ -f "$HOME/tinyasr/cli-v8/server.toml" ]; then
+    cp "$HOME/tinyasr/cli-v8/server.toml" "$dest/server.toml"
   else
     sed "s|^model_dir = 'models'|model_dir = '../models'|" server.example.toml > "$dest/server.toml"
   fi
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v7/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v8/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -44,11 +44,11 @@ cargo build --offline --release --features server --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v7/tinyasr"
+  test -x "$HOME/tinyasr/cli-v8/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v8/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v7/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v9/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v8/tinyasr" "$p"
   done
 )
 ```
@@ -125,6 +125,20 @@ ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --inpu
 ```
 
 WebSocket 使用 `/v1/audio/stream?mode=delta`。每条事件的 seq 从 1 递增。将本地文本保留前 keep 个 Unicode 码点，再追加 append。Python 可用 `text = text[:event["keep"]] + event["append"]`，JavaScript 用 Array.from 按码点处理。keep 可能减小，不能把上次显示内容当作定稿。序号跳跃时暂停应用补丁，等待完整 final 或重新开始。正常 EOF 或 finish 排空后，final 用 keep=0 重建全文，并保留 text、words、sentences 和 duration_ms。取消没有终稿。
+
+### 连续中文语音的内存与切分
+
+中文模型可能把没有空格的整段话当作一个内部词。旧版只在词间找停顿，遇到这种输入时可能从开头反复重算。cli-v9 的实时识别在包含左上下文的原始窗口达到约 20 秒时，按音频帧触发检查。优先使用已经确认的句界，否则在有明确时间差的 token 之间找可回放的边界。优先选择距当前 2 到 8 秒的较大间隙，保留约 4 秒左上下文和可修订尾部。不会切开同帧 token 或连续数字内部。找不到可靠边界时可能延后切分。补齐的前导和尾部静音也会计入模型输入，20 秒并非硬性内存上限。
+
+以下为一次 macOS arm64 Release 的回环测试。使用简体中文模型、5 个模型线程和束宽 4，循环合成语音，加速发送，未额外设置分配器参数。表中为服务进程采样峰值 RSS，单位 MiB。单流与双流使用各自的服务进程并行测试。
+
+| 音频内容与时长 | 单流 | 双流合计 |
+| --- | ---: | ---: |
+| 短句连续循环 10 分钟，不另补停顿 | 274.2 | 349.3 |
+| 课程连续循环 10 分钟，不另补停顿 | 280.3 | 337.1 |
+| 课程每轮约 14.13 秒，补至 18 秒后循环 120 分钟 | 229.0 | 293.1 |
+
+10 分钟组分别使用单流快照和双流增量，120 分钟组均用增量。每组各路终稿和逐词时间轴一致。该结果仅说明测试样本上的行为，不能推断真实录音的准确率或其他平台的内存峰值。macOS 临时浮点缓冲区按容量档分配，减少不同尺寸空闲大块的驻留。长会话仍需保存终稿、词时间轴及分段信息。取消后识别名额可以复用，进程 RSS 未必立即下降。请按实测资源设置并发和音频时长。
 
 ### serve
 

@@ -84,7 +84,16 @@ mod imp {
             return None;
         }
         let mut p = lock();
-        let i = (0..p.free.len()).filter(|&i| (n..=2 * n).contains(&p.free[i].capacity())).min_by_key(|&i| p.free[i].capacity())?;
+        let Some(i) = (0..p.free.len()).filter(|&i| (n..=2 * n).contains(&p.free[i].capacity())).min_by_key(|&i| p.free[i].capacity()) else {
+            // macOS 会驻留大量尺寸各异的已释放大块。让相邻重解码共用容量档，
+            // 只改变容量，不改变有效长度、零初始化规则或池的保留上限。
+            #[cfg(target_os = "macos")]
+            if (65536..=8 << 20).contains(&n) {
+                drop(p);
+                return Some(Vec::with_capacity(n.next_power_of_two()));
+            }
+            return None;
+        };
         let v = p.free.swap_remove(i);
         p.kept -= v.capacity();
         Some(v)

@@ -60,6 +60,13 @@ fn sign(c: char) -> bool {
         | '\u{1067}'..='\u{106D}' | '\u{1071}'..='\u{1074}' | '\u{1082}'..='\u{108D}' | '\u{17B4}'..='\u{17D3}')
 }
 
+// 切分点也必须能在下一次带左上下文的重解码中由 since 恢复。
+pub(crate) fn token_boundary(text: &str, b: usize) -> bool {
+    let (p, c) = (text[..b].chars().next_back(), text[b..].chars().next());
+    c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || p.is_some_and(unspaced)))
+        && p != Some('\u{17D2}')
+}
+
 /// The words that start at `t0` (s) or later: what is left of a re-decode without its left context. In a script
 /// written without spaces a "word" can be a whole phrase that starts in the left context and goes on after it: that
 /// one is cut at its first token from `t0` on, instead of being dropped with everything it says after `t0`.
@@ -68,12 +75,7 @@ pub fn since(ws: Vec<W>, t0: f64) -> Vec<W> {
         if w.t >= t0 {
             return Some(w);
         }
-        let &(b, t) = w.ts.iter().find(|&&(b, t)| {
-            let (p, c) = (w.w[..b].chars().next_back(), w.w[b..].chars().next());
-            t >= t0
-                && c.is_some_and(|c| c.is_alphanumeric() && !sign(c) && (unspaced(c) || p.is_some_and(unspaced)))
-                && p != Some('\u{17D2}') // a Khmer subscript follows
-        })?;
+        let &(b, t) = w.ts.iter().find(|&&(b, t)| t >= t0 && token_boundary(&w.w, b))?;
         let ts: Vec<_> = w.ts.iter().filter(|x| x.0 >= b).map(|x| (x.0 - b, x.1)).collect();
         Some(W { first: w.first + w.ts.len() - ts.len(), w: w.w[b..].into(), t, ts, join: true, ..w })
     };

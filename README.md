@@ -23,6 +23,8 @@
 
 HTTP 按块写入匿名临时文件，上传和识别共享并发名额。长时间实时预览可用 `listen --format json --delta` 或 WebSocket 的 `/v1/audio/stream?mode=delta`。按序号保留 keep 个 Unicode 码点，再附加 append。临时文字随时可能回退，结束以 final 为准。默认 JSON 仍返回完整快照。
 
+**连续中文语音。** cli-v9 修复长时间无明显停顿时重解码窗口持续增长的问题。listen 和 WebSocket 共用这项改动，原来的 JSON 快照和增量协议都可继续使用。macOS 构建按容量档复用大块临时缓冲区，无需修改系统分配器。模型、已提交文本、时间轴和终稿仍会占用内存。[窗口边界、实测数据与限制](CLI.zh-CN.md#连续中文语音的内存与切分)
+
 ### 从 cli-v6 迁移服务
 
 新版只接受 `serve --config 文件` 或帮助。无参数时读实际可执行文件旁的 `server.toml`。删除启动脚本中的 `--port` 和 `--model-dir`，改填文件里的 `port` 和 `model_dir`。使用标准 TOML，HTTP 与 WebSocket 参数分别位于 `[http]` 和 `[ws]` 表，启动时校验全部必填字段。环境变量不能覆盖服务参数。其他命令未找到默认配置时沿用原限额。
