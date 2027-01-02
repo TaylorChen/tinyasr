@@ -290,3 +290,58 @@ mod tests {
         assert_eq!(clock(360000001, '.'), "100:00:00.001");
     }
 }
+
+#[cfg(all(feature = "server", unix))]
+impl Document {
+    pub(super) fn plain(&self) -> String {
+        join(&self.words)
+    }
+    pub(super) fn api_json(&self, verbose: bool, word: bool, segment: bool) -> String {
+        let mut out = format!(r#"{{"text":{}"#, quote(&self.plain()));
+        let seconds = |ms: u64| ms as f64 / 1000.;
+        if verbose {
+            write!(
+                out,
+                r#","task":"transcribe","language":"zh","duration":{}"#,
+                seconds(self.duration)
+            )
+            .unwrap();
+            if segment || !word {
+                out.push_str(",\"segments\":[");
+                for (i, s) in self.sentences().enumerate() {
+                    if i > 0 {
+                        out.push(',')
+                    }
+                    write!(
+                        out,
+                        r#"{{"id":{i},"text":{},"start":{},"end":{}}}"#,
+                        quote(&join(s)),
+                        seconds(s[0].start),
+                        seconds(s.last().unwrap().end)
+                    )
+                    .unwrap();
+                }
+                out.push(']');
+            }
+            if word || !segment {
+                out.push_str(",\"words\":[");
+                for (i, w) in self.words.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',')
+                    }
+                    write!(
+                        out,
+                        r#"{{"word":{},"start":{},"end":{}}}"#,
+                        quote(&w.text),
+                        seconds(w.start),
+                        seconds(w.end)
+                    )
+                    .unwrap();
+                }
+                out.push(']');
+            }
+        }
+        out.push('}');
+        out
+    }
+}

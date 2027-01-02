@@ -1,25 +1,18 @@
 """离线服务入口。只将已校验的数据交给同一份 Rust 可执行文件。"""
 import argparse
-import base64
 import contextlib
-import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import select
 import signal
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
-from email.message import Message
-from http.server import BaseHTTPRequestHandler, HTTPServer
 
 BIN = sys.argv[1]
 LIMIT = 25_000_000
-MODEL = "tinyasr-zh"
 
 
 def encode(value):
@@ -177,179 +170,6 @@ def collect(args, stream, source):
                 print(f'[{event["end_ms"]} ms] {event["text"]}', file=sys.stderr, flush=True)
 
 
-def multipart(content_type, body):
-    header = Message()
-    header["Content-Type"] = content_type
-    boundary = header.get_boundary()
-    require(header.get_content_type() == "multipart/form-data" and boundary
-            and re.fullmatch(r"[a-zA-Z0-9'()+_,./:=?-]{1,70}", boundary))
-    marker = b"--" + boundary.encode()
-    require(body.startswith(marker+b"\r\n") and body.count(b"\r\n"+marker) <= 8)
-    parts = body[len(marker)+2:].split(b"\r\n"+marker)
-    require(parts.pop() in (b"--", b"--\r\n"))
-    fields = {}
-    timing_fields = set()
-    for i, part in enumerate(parts):
-        if i:
-            require(part.startswith(b"\r\n"))
-            part = part[2:]
-        headers, sep, value = part.partition(b"\r\n\r\n")
-        require(sep and len(headers) < 4096)
-        msg = Message()
-        for line in headers.decode().split("\r\n"):
-            key, colon, val = line.partition(":")
-            require(colon and key not in msg)
-            msg[key] = val.strip()
-        name = msg.get_param("name", header="content-disposition")
-        require(msg.get_content_disposition() == "form-data")
-        if name == "timestamp_granularities[]":
-            require(value in (b"word", b"segment") and value not in timing_fields)
-            timing_fields.add(value)
-            continue
-        require(name in
-                ("file", "model", "language", "response_format", "stream") and name not in fields)
-        require(name == "file" or len(value) < 128)
-        fields[name] = value if name == "file" else value.decode()
-    require(fields.get("model") in (MODEL, "whisper-1") and fields.get("language", "zh") == "zh"
-            and fields.get("stream", "false") == "false" and fields.get("file"))
-    fmt = fields.get("response_format", "json")
-    require(not timing_fields or fmt == "verbose_json")
-    require(fmt in ("text", "json", "verbose_json", "srt", "vtt"))
-    result = media(fields["file"], fmt if fmt in ("srt", "vtt") else "json")
-    if fmt in ("srt", "vtt"):
-        return result, "text/vtt" if fmt == "vtt" else "application/x-subrip"
-    if fmt == "text":
-        return result["text"], "text/plain"
-    payload = dict(text=result["text"])
-    if fmt == "verbose_json":
-        def timing(row):
-            return dict(start=row["start_ms"]/1000, end=row["end_ms"]/1000)
-        payload.update(task="transcribe", language="zh", duration=result["duration_ms"]/1000,
-                       segments=[dict(id=i, text=s["text"], **timing(s))
-                                 for i, s in enumerate(result["sentences"])],
-                       words=[dict(word=w["text"], **timing(w)) for w in result["words"]])
-        if timing_fields == {b"word"}:
-            del payload["segments"]
-        if timing_fields == {b"segment"}:
-            del payload["words"]
-    return payload, "application/json"
-
-
-def frame(op, data):
-    n = len(data)
-    size = bytes([n]) if n < 126 else (struct.pack("!BH", 126, n) if n < 65536
-                                      else struct.pack("!BQ", 127, n))
-    return bytes([128 | op]) + size + data
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *_):
-        pass  # 不记录请求内容和 URL
-
-    def handle(self):
-        self.connection.settimeout(10)
-        try:
-            with deadline(15):
-                self.handle_one_request()
-        except (OSError, ValueError):
-            self.close_connection = True
-
-    def handle_expect_100(self):
-        self.send_error(417)
-        return False
-
-    def reply(self, code, value, mime="application/json"):
-        body = value.encode() if isinstance(value, str) else encode(value)
-        self.send_response(code)
-        self.send_header("Content-Type", mime+"; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        self.close_connection = True
-        upgraded = False
-        try:
-            require(not self.headers.get_all("Origin") and len(self.headers.get_all("Host", [])) == 1
-                    and self.headers["Host"] in (f"127.0.0.1:{self.server.server_port}",
-                                                 f"localhost:{self.server.server_port}"))
-            require("Transfer-Encoding" not in self.headers)
-            if self.command == "POST" and self.path == "/v1/audio/transcriptions":
-                require(len(self.headers.get_all("Content-Length", [])) == 1)
-                n = int(self.headers["Content-Length"])
-                if n > LIMIT+16384:
-                    return self.reply(413, {"error": {"message": "请求过大"}})
-                require(n > 0)
-                body = self.rfile.read(n)
-                require(len(body) == n)
-                signal.alarm(100)
-                return self.reply(200, *multipart(self.headers.get("Content-Type", ""), body))
-            if self.command != "GET":
-                return self.reply(404, {"error": {"message": "路径无效"}})
-            if self.path == "/health":
-                return self.reply(200, {"status": "ok"})
-            if self.path == "/v1/models":
-                return self.reply(200, dict(object="list", data=[
-                    dict(id=MODEL, object="model", created=0, owned_by="local")]))
-            if self.path != "/v1/audio/stream":
-                return self.reply(404, {"error": {"message": "路径无效"}})
-            key = self.headers.get("Sec-WebSocket-Key", "")
-            require(self.headers.get("Upgrade", "").lower() == "websocket"
-                    and "upgrade" in self.headers.get("Connection", "").lower().replace(" ", "").split(",")
-                    and self.headers.get("Sec-WebSocket-Version") == "13"
-                    and len(base64.b64decode(key, validate=True)) == 16)
-            accept = hashlib.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-            self.send_response(101)
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header("Sec-WebSocket-Accept", base64.b64encode(accept).decode())
-            self.end_headers()
-            upgraded = True
-            signal.alarm(660)
-            self.stream()
-        except (ValueError, OSError, subprocess.TimeoutExpired):
-            if upgraded:
-                self.wfile.write(frame(8, struct.pack("!H", 1008)))
-            else:
-                self.reply(400, {"error": {"message": "请求无效、解码失败或未识别到语音"}})
-
-    do_POST = do_GET
-
-    def stream(self):
-        def read(n):
-            data = self.rfile.read(n)
-            require(len(data) == n)
-            return data
-
-        with live() as stream:
-            while True:
-                opcode, length = read(2)
-                require(opcode in (129, 130, 136, 137, 138) and length & 128)
-                length &= 127
-                require(length < 127 and (opcode < 136 or length < 126))
-                if length == 126:
-                    length = int.from_bytes(read(2), "big")
-                    require(length >= 126)
-                mask = read(4)
-                data = bytes(v ^ mask[i % 4] for i, v in enumerate(read(length)))
-                if opcode == 136:
-                    self.wfile.write(frame(8, b""))
-                    return
-                if opcode == 137:
-                    self.wfile.write(frame(10, data))
-                elif opcode == 129:
-                    require(data == b"finish")
-                    final = dict(type="final", **json.loads(stream.finish()))
-                    self.wfile.write(frame(1, encode(final)) + frame(8, b"\x03\xe8"))
-                    return
-                elif opcode == 130:
-                    for event in stream.push(data):
-                        self.wfile.write(frame(1, encode(event)))
-
-
 def read_media(root, path):
     require(isinstance(path, str) and path and not os.path.isabs(path))
     pieces = path.split("/")
@@ -463,11 +283,9 @@ def main():
     mic = sub.add_parser("listen", description="默认请求麦克风，Ctrl+C 排空。")
     mic.add_argument("--input", default="default", help="default、设备编号或 stdin（16 kHz 单声道 s16le）")
     mic.add_argument("--format", choices=["txt", "json", "srt", "vtt"], default="txt")
-    http = sub.add_parser("serve", description="仅绑定 127.0.0.1")
-    http.add_argument("--port", type=int, default=8080)
     rpc = sub.add_parser("mcp", description="本地 stdio MCP 服务")
     rpc.add_argument("--root", required=True, type=Path, help="仅允许读取此目录内的媒体")
-    for p in (mic, http, rpc):
+    for p in (mic, rpc):
         p.add_argument("--model-dir", type=Path)
     args = parser.parse_args(sys.argv[2:])
     if os.name != "posix":
@@ -481,11 +299,6 @@ def main():
             raise ValueError(f"缺少模型 {file}，请检查 --model-dir")
     if args.mode == "listen":
         listen(args)
-    elif args.mode == "serve":
-        require(0 <= args.port <= 65535)
-        with HTTPServer(("127.0.0.1", args.port), Handler) as server:
-            print(f"http://127.0.0.1:{server.server_port}", file=sys.stderr, flush=True)
-            server.serve_forever()
     else:
         root = os.open(args.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

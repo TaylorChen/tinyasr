@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import socket
 import subprocess as sp
@@ -177,13 +178,22 @@ def rpc(root):
 
 
 def http_api(root, pcm):
-    with sp.Popen([BIN, "serve", "--port", "0"], stderr=PIPE) as p, contextlib.ExitStack() as cleanup:
+    tools = root/"tools"
+    tools.mkdir()
+    (tools/"ffmpeg").symlink_to(shutil.which("ffmpeg"))
+    env = dict(os.environ, PATH=str(tools))
+    with sp.Popen([BIN, "serve", "--port", "0"], stderr=PIPE, env=env) as p, contextlib.ExitStack() as cleanup:
         cleanup.callback(p.terminate)
         port = int(p.stderr.readline().split(b":")[-1])
 
         def request(path, status=200, body=None, **headers):
             with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=110)) as c:
-                c.request("GET" if body is None else "POST", path, body, headers)
+                try:
+                    c.request("GET" if body is None else "POST", path, body, headers)
+                except BrokenPipeError:
+                    # 满载时服务端在读取大文件前即返回，仍须读到并校验 503。
+                    if status != 503:
+                        raise
                 response = c.getresponse()
                 out = response.read().decode()
                 assert response.status == status, (response.status, out[:150])
@@ -197,11 +207,16 @@ def http_api(root, pcm):
         url = "/v1/audio/transcriptions"
         request(url, 413, b"", **{"Content-Length": "26000000"})
         request(url, 400, b"bad")
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            # 即使相同的长度也要拒绝，不能等待读取正文。
+            sock.sendall(f"POST {url} HTTP/1.1\r\nHost: localhost:{port}\r\n"
+                         "Content-Length: 100\r\ncontent-length: 100\r\n\r\n".encode())
+            assert sock.recv(4096).startswith(b"HTTP/1.1 400")
         for fmt in ("text", "json", "verbose_json", "srt", "vtt", "bad"):
             data = b""
             for key, value in [("model", b"whisper-1"), ("language", b"zh"),
                                ("response_format", fmt.encode()), ("file", (root/"a.wav").read_bytes())]:
-                suffix = '; filename="../../ignored.wav"' if key == "file" else ""
+                suffix = '; filename="../../忽略的文件.wav"' if key == "file" else ""
                 data += f'--test\r\nContent-Disposition: form-data; name="{key}"{suffix}\r\n\r\n'.encode()
                 data += value + b"\r\n"
             out = request(url, 400 if fmt == "bad" else 200, data+b"--test--\r\n",
@@ -209,13 +224,41 @@ def http_api(root, pcm):
             if fmt != "bad":
                 assert "谢谢大家" in out
             if fmt == "verbose_json":
+                valid = data
                 assert json.loads(out)["words"][-1]["end"] <= len(pcm)/32000
             if fmt in ("srt", "vtt"):
                 assert "-->" in out
-        print("HTTP 五格式和错误路径通过")
-        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        headers = {"Content-Type": "multipart/form-data; boundary=test"}
+        def field(name, value):
+            return f'--test\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
+        word = field("timestamp_granularities[]", "word")
+        segment = field("timestamp_granularities[]", "segment")
+        end = b"--test--\r\n"
+        for extra in (word, segment, word+segment):
+            doc = json.loads(request(url, 200, valid+extra+end, **headers))
+            assert ("words" in doc) == (word in extra)
+            assert ("segments" in doc) == (segment in extra)
+        for extra in (word*2, field("model", "whisper-1"), field("stream", "true"),
+                      field("unknown", "x"), field("stream", "x"*128)):
+            request(url, 400, valid+extra+end, **headers)
+        request(url, 400, valid+end+b"junk", **headers)
+        request(url, 400, valid.replace(b"Content-Disposition", b"X:"+b" "*4096+b"\r\nContent-Disposition", 1)+end, **headers)
+        print("HTTP 五格式、时间戳、无 Python 和错误路径通过")
+
+        def connect():
+            sock = socket.create_connection(("127.0.0.1", port), timeout=15)
             sock.sendall(f"GET /v1/audio/stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode())
             assert b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in sock.recv(4096)
+            return sock
+
+        with connect() as idle, connect() as cancelled:
+            request(url, 503, valid+end, **headers)
+            request("/health")
+            cancelled.close()
+            assert idle.recv(4) == b"\x88\x02\x03\xf0"
+        request(url, 200, valid+end, **headers)
+        print("并发上限、健康检查、断连、空闲超时及许可释放通过")
+        with connect() as sock:
             sock.sendall(b"\x82\x00")
             assert sock.recv(4)[0] == 136
         script = """

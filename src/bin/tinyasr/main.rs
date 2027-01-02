@@ -1,4 +1,6 @@
 mod render;
+#[cfg(all(feature = "server", unix))]
+mod server;
 mod service;
 
 use std::{
@@ -149,15 +151,7 @@ fn inputs(o: &Options) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn recognize(
-    models: &Models,
-    path: Option<&Path>,
-    capture: bool,
-) -> Result<(Vec<Word>, u64, Vec<Vec<tinyasr::Emission>>)> {
-    let mut t = Transcription::new(models, "zh-Hans", 4)?;
-    if capture {
-        t.enable_trace();
-    }
+fn decoder(path: Option<&Path>) -> Result<Command> {
     let mut decoder = Command::new("ffmpeg");
     decoder
         .env_clear()
@@ -179,11 +173,24 @@ fn recognize(
             "fd:",
         ]);
     }
-    let mut child = decoder
+    decoder
         .args([
             "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
         ])
-        .stdout(Stdio::piped())
+        .stdout(Stdio::piped());
+    Ok(decoder)
+}
+
+fn recognize(
+    models: &Models,
+    path: Option<&Path>,
+    capture: bool,
+) -> Result<(Vec<Word>, u64, Vec<Vec<tinyasr::Emission>>)> {
+    let mut t = Transcription::new(models, "zh-Hans", 4)?;
+    if capture {
+        t.enable_trace();
+    }
+    let mut child = decoder(path)?
         .spawn()
         .map_err(|e| format!("无法启动 ffmpeg：{e}"))?;
     let mut pipe = child.stdout.take().unwrap();
@@ -319,7 +326,11 @@ fn load_models(models: Option<PathBuf>) -> Result<Models> {
 
 fn run() -> Result<()> {
     match env::args().nth(1).as_deref() {
-        Some("listen" | "serve" | "mcp") => return service::launch(),
+        #[cfg(all(feature = "server", unix))]
+        Some("serve") => return server::run(),
+        #[cfg(not(all(feature = "server", unix)))]
+        Some("serve") => return Err("serve 需要 POSIX 和 --features server".into()),
+        Some("listen" | "mcp") => return service::launch(),
         Some("--internal-pcm") => return service::live(),
         Some("--internal-media") => return service::media(),
         _ => {}

@@ -15,7 +15,7 @@
 - `tinyasr serve` 仅监听 127.0.0.1:8080，支持健康检查、模型列表、OpenAI 常用 multipart 转写格式和自定义 WebSocket 实时转写。
 - `tinyasr mcp --root 录音目录` 通过 stdio 提供单文件、批量、字幕、置信度和本地词表纠错五个工具。
 
-新入口使用 POSIX、Python 3.10+ 标准库和本机 ffmpeg，HTTP 和 MCP 媒体解码需要 ffmpeg 支持 fd。默认离线，单段最多十分钟。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
+在 POSIX 上，`serve` 由 Rust Axum 和 Tokio 提供，启动时加载一次模型，HTTP 与 WebSocket 共用两个识别名额，满载返回 503。服务运行无需 Python。仅 HTTP 文件解码需要支持 fd 的 ffmpeg。另两个入口 `listen` 和 `mcp` 仍使用 Python 3.10+ 标准库，麦克风采集需要 ffmpeg，MCP 解码也需要 fd。默认离线，单段最多十分钟。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
 
 ## 快速开始
 
@@ -24,7 +24,7 @@
 在仓库根目录构建。首次准备模型时，可把仓库 models 目录下这三个同名 .gz 文件解压到上述目录（保留原压缩文件）。把示例文件和目录替换为自己的路径。
 
 ```sh
-cargo build --release --offline --bin tinyasr
+cargo build --release --features server --bin tinyasr
 ./target/release/tinyasr "课程.mp4" "整理/正文.txt"
 ./target/release/tinyasr --format md --timestamps "课程.mp4"
 ./target/release/tinyasr --format all --output-dir 成果 "课程.mp4"
@@ -110,10 +110,10 @@ printf 'auto\t转鞋\t转写\t语音\nreview\t语音转写\t语音识别\n' > �
 ## 测试与扩展
 
 ```sh
-cargo test --offline
+cargo test --features server --offline
 python3 tests/weknora.py
 python3 tests/direct.py
 python3 -B tests/confidence.py
 ```
 
-Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。CLI 不新增 Cargo 依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。
+Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。首次构建服务需联网获取 Cargo 依赖或提前准备缓存，之后可加 `--offline`。默认库与不含服务的 CLI 构建不启用这些可选依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。

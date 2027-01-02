@@ -1,14 +1,14 @@
 # 本地中文音视频转写
 
-使用已有的 Rust/Cargo（支持 edition 2024）、PATH 中的 ffmpeg 和本地模型。CLI 不下载模型，无新增 Cargo 依赖。原库和本地改动沿用 Apache-2.0。
+使用已有的 Rust/Cargo（支持 edition 2024）、PATH 中的 ffmpeg 和本地模型。CLI 不下载模型。默认库、C ABI 与不带服务的 CLI 无外部 Rust 依赖。POSIX 上使用 `--features server` 启用服务，首次构建需要准备 Cargo 缓存。原库和本地改动沿用 Apache-2.0。
 
 ## 构建与试跑
 
 在仓库根目录执行。默认模型目录为 `$HOME/tinyasr/models`，也可设置 `TINYASR_MODEL_DIR` 或传入优先级更高的 `--model-dir 目录`。目录中需要 `zh.tzf`、`silero_vad.onnx`。有 `tinypar.tpar` 时自动换行和分段，缺少时会提示并继续。
 
 ```sh
-cargo test --offline
-cargo build --offline --release --bin tinyasr
+cargo test --features server
+cargo build --offline --release --features server --bin tinyasr
 ./target/release/tinyasr --help
 ./target/release/tinyasr --format all --timestamps "课程 第一讲.mp4"
 ```
@@ -21,13 +21,13 @@ cargo build --offline --release --bin tinyasr
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v5"
+  dest="$HOME/tinyasr/cli-v6"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v4/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v5/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -39,11 +39,11 @@ cargo build --offline --release --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v4/tinyasr"
+  test -x "$HOME/tinyasr/cli-v5/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v5/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v4/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v6/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v5/tinyasr" "$p"
   done
 )
 ```
@@ -70,7 +70,7 @@ tinyasr -- -开头的文件.wav
 
 ## 实时转写、HTTP 与 MCP
 
-三个入口复用当前二进制中的中文模型和渲染器。需要 POSIX、Python 3.10+ 标准库及 ffmpeg，服务端媒体解码需要 [fd 协议](https://ffmpeg.org/ffmpeg-protocols.html#fd)，可用 `ffmpeg -protocols` 确认。支持相同的 `--model-dir` 和环境变量，始终离线。每次请求或会话单独加载模型。时间戳由模型估计，不含 OCR、说话人分离或独立强制对齐。
+三个入口复用当前二进制中的中文模型和渲染器。在 POSIX 上，serve 不调用 Python，listen 和 mcp 需要 Python 3.10+ 标准库。麦克风采集需要 ffmpeg，HTTP 与 MCP 文件解码需要 ffmpeg 支持 [fd 协议](https://ffmpeg.org/ffmpeg-protocols.html#fd)，可用 `ffmpeg -protocols` 确认。支持相同的 `--model-dir` 和环境变量，始终离线。serve 启动时加载一次只读模型，每个文件或实时流单独创建识别状态。时间戳由模型估计，不含 OCR、说话人分离或独立强制对齐。
 
 ### listen
 
@@ -87,17 +87,19 @@ ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --inpu
 
 ### serve
 
-先运行 `tinyasr serve --port 8080`，在另一终端执行下列请求。仅绑定 IPv4 回环，不提供认证、跨域或公网服务。只在可信的单用户环境运行，其他本机进程也能请求。拒绝 Origin、非本机 Host、分块上传和客户端文件路径。每次仅处理一个连接，长会话会占用服务。健康检查确认进程响应，不能证明推理成功。
+服务依赖 [Axum 0.8](https://docs.rs/axum/0.8.9/axum/) 的 HTTP/1、multipart 和 WebSocket 功能，以及 [Tokio 1](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html) 的运行时、网络、定时器、信号、子进程和阻塞任务。Hyper 1 和 hyper-util 0.1 控制 HTTP/1 连接与读头超时，base64 0.22 校验握手，tempfile 3 创建匿名文件。推理不在异步线程运行。超时或断连时终止解码子进程，已经开始的同步模型调用在返回后释放名额。
+
+先运行 `tinyasr serve --port 8080`，在另一终端执行下列请求。仅绑定 IPv4 回环，不提供认证、跨域或公网服务。只在可信的单用户环境运行，其他本机进程也能请求。拒绝 Origin、非本机 Host、分块上传和客户端文件路径。HTTP 最多同时处理 32 个连接。上传和 WebSocket 合计最多两个任务，不排队，名额用完返回 503。每个流按顺序处理，每次只交付一条消息给阻塞线程。健康检查确认进程响应，不能证明推理成功。
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/v1/models
-curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions -F model=tinyasr-zh -F file=@课程.mp4 -F language=zh -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+curl -fsS -H 'Expect:' http://127.0.0.1:8080/v1/audio/transcriptions -F model=tinyasr-zh -F file=@课程.mp4 -F language=zh -F response_format=verbose_json -F 'timestamp_granularities[]=word'
 ```
 
-按 [OpenAI 转写接口](https://platform.openai.com/docs/api-reference/audio/createTranscription) 和[模型列表](https://platform.openai.com/docs/api-reference/models/list)实现常用子集。multipart 需 file、model，兼容别名 whisper-1，实际仍跑本地中文模型。language 仅 zh，response_format 支持 json（默认，仅 text）、text、verbose_json（秒级时间，可选 word 和 segment）、srt、vtt。未实现 prompt、翻译、SSE 和云模型特有字段。未知参数返回错误。请求头和正文共 15 秒，连接空闲 10 秒，上传文件上限 25,000,000 字节。文件名忽略，临时文件通过描述符交给 ffmpeg，只开放 fd 协议和常见媒体容器，结束自动清理。
+按 [OpenAI 转写接口](https://platform.openai.com/docs/api-reference/audio/createTranscription) 和[模型列表](https://platform.openai.com/docs/api-reference/models/list)实现常用子集。multipart 需 file、model，兼容别名 whisper-1，实际仍跑本地中文模型。language 仅 zh，response_format 支持 json（默认，仅 text）、text、verbose_json（秒级时间，可选 word 和 segment）、srt、vtt。未实现 prompt、翻译、SSE 和云模型特有字段。未知参数返回错误。请求头限 10 秒，头和正文共 15 秒，空闲上限 10 秒。拒绝 Expect 握手（417），大文件用上例的空 Expect 头。上传文件上限 25,000,000 字节，表单总长最多再加 16,384 字节。解码和推理共限 90 秒，解码音频不超过 600 秒。文件名忽略，临时文件通过描述符交给 ffmpeg，只开放 fd 协议和常见媒体容器，结束自动清理。
 
-实时端点 `ws://127.0.0.1:8080/v1/audio/stream` 是自定义 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) 子集，供非浏览器客户端使用。按顺序发送带掩码的独立二进制帧（每帧至多 65535 字节，不支持分片或压缩），PCM 与 listen 相同。最后发送文本帧 `finish`，读取逐帧 JSON 快照和 final，服务端随后关闭。直接关闭表示取消。总连接上限 660 秒，音频上限 600 秒。见下方可执行客户端测试。
+实时端点 `ws://127.0.0.1:8080/v1/audio/stream` 是自定义 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) 子集，供非浏览器客户端使用。按顺序发送带掩码的二进制消息（单帧及重组后的消息均至多 65535 字节，不支持压缩），PCM 与 listen 相同。最后发送文本帧 `finish`，读取逐帧 JSON 快照和 final，服务端随后关闭。直接关闭表示取消。总连接上限 660 秒，音频上限 600 秒。见下方可执行客户端测试。
 
 ### mcp
 
@@ -127,7 +129,7 @@ JSON
 在 macOS 仓库根目录执行。使用本机已有的 Tingting 语音和 Node.js 22.4+ 内置 WebSocket 客户端。脚本在临时目录生成合成音视频，按真实节奏回放 stdin 和模拟采集进程，执行 HTTP 请求、WebSocket 和独立 stdio 客户端的五个工具调用，退出时清理。不会请求真实麦克风。
 
 ```sh
-cargo build --offline --release --bin tinyasr
+cargo build --offline --release --features server --bin tinyasr
 python3 tests/services.py target/release/tinyasr
 ```
 

@@ -39,18 +39,22 @@ pub fn media() -> Result<()> {
     Ok(())
 }
 
-// 每 100 ms 回复一行，空行表示没有变化。短块只能出现在 EOF。
-pub fn live() -> Result<()> {
-    let models = load_models(None)?;
-    let mut session = Session::new(&models, "zh-Hans", Default::default())?;
-    let mut frozen = Vec::new();
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    let mut bytes = Vec::with_capacity(3200);
-    let mut total = 0;
-    loop {
-        bytes.clear();
-        input.by_ref().take(3200).read_to_end(&mut bytes)?;
+pub(super) struct Live<'a> {
+    session: Session<'a>,
+    frozen: Vec<Word>,
+    total: u64,
+}
+impl<'a> Live<'a> {
+    pub fn new(models: &'a Models) -> Result<Self> {
+        Ok(Self {
+            session: Session::new(models, "zh-Hans", Default::default())?,
+            frozen: vec![],
+            total: 0,
+        })
+    }
+
+    // 每次 100 ms，末尾用不足一块（可为空）触发排空。
+    pub fn step(&mut self, bytes: &[u8], fmt: &str) -> Result<String> {
         if bytes.len() % 2 != 0 {
             return Err("PCM 样本不完整".into());
         }
@@ -58,23 +62,23 @@ pub fn live() -> Result<()> {
             .chunks_exact(2)
             .map(|x| i16::from_le_bytes([x[0], x[1]]) as f32 / 32768.)
             .collect();
-        total += pcm.len() as u64;
-        let ms = total / 16;
+        self.total += pcm.len() as u64;
+        let ms = self.total / 16;
         let done = pcm.len() < 1600;
-        let mut events = session.push(&pcm);
+        let mut events = self.session.push(&pcm);
         if done {
-            events.extend(session.finish())
+            events.extend(self.session.finish())
         }
         let mut preview = Vec::new();
         let mut changed = false;
         for event in events {
             match event {
                 Event::Commit(words) => {
-                    frozen.extend(words);
+                    self.frozen.extend(words);
                     preview.clear();
                 }
                 Event::Replace(words) => {
-                    frozen = words;
+                    self.frozen = words;
                     preview.clear();
                 }
                 Event::Partial { mut open, tail } => {
@@ -86,20 +90,36 @@ pub fn live() -> Result<()> {
             changed = true;
         }
         if done {
-            let doc = Document::new(frozen, ms)?;
-            let fmt = env::args().nth(2).unwrap_or_default();
-            write!(output, "{}", doc.render(&fmt, false))?;
-            return Ok(output.flush()?);
+            return Ok(Document::new(std::mem::take(&mut self.frozen), ms)?.render(fmt, false));
         }
         if changed {
-            let words = frozen.iter().chain(&preview).cloned().collect();
+            let words = self.frozen.iter().chain(&preview).cloned().collect();
             if let Ok(doc) = Document::new(words, ms) {
-                write!(
-                    output,
+                return Ok(format!(
                     r#"{{"type":"partial","end_ms":{ms},"text":{}}}"#,
                     quote(doc.render("txt", false).trim_end())
-                )?;
+                ));
             }
+        }
+        Ok(String::new())
+    }
+}
+
+// 每 100 ms 回复一行，空行表示没有变化。短块只能出现在 EOF。
+pub fn live() -> Result<()> {
+    let models = load_models(None)?;
+    let mut live = Live::new(&models)?;
+    let fmt = env::args().nth(2).unwrap_or_default();
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut bytes = Vec::with_capacity(3200);
+
+    loop {
+        bytes.clear();
+        input.by_ref().take(3200).read_to_end(&mut bytes)?;
+        output.write_all(live.step(&bytes, &fmt)?.as_bytes())?;
+        if bytes.len() < 3200 {
+            return Ok(output.flush()?);
         }
         writeln!(output)?;
         output.flush()?;

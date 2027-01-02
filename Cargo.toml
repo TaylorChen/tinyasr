@@ -17,7 +17,15 @@ default = ["std"]
 std = []
 c-api = []
 
+server = ["std", "dep:axum", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:base64", "dep:tempfile"]
+
 [dependencies]
+axum = { version = "0.8.9", optional = true, default-features = false, features = ["http1", "ws", "multipart"] }
+tokio = { version = "1", optional = true, features = ["rt", "net", "sync", "time", "process", "io-util", "signal", "macros"] }
+hyper = { version = "1", optional = true, features = ["server", "http1"] }
+hyper-util = { version = "0.1", optional = true, features = ["tokio", "service"] }
+base64 = { version = "0.22", optional = true }
+tempfile = { version = "3", optional = true, default-features = false }
 
 [profile.release]
 opt-level = 3
