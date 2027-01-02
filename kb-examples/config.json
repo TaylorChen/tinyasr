@@ -1,0 +1,25 @@
+{
+  "enabled": ["json"],
+  "mode": "review",
+  "scope": "keywords",
+  "sources": {
+    "json": {"type":"json","path":"data.json"},
+    "csv": {"type":"csv","path":"data.csv"},
+    "wiki": {"type":"wiki","path":"wiki"},
+    "sqlite": {"type":"sqlite","path":"demo.db"},
+    "elasticsearch": {"type":"elasticsearch","url":"https://es.example.org","key_env":"TINYASR_ES_KEY","index":"docs"},
+    "dify": {"type":"dify","url":"https://api.dify.ai","key_env":"TINYASR_DIFY_KEY","dataset":"demo"},
+    "ragflow": {"type":"ragflow","url":"https://rag.example.org","key_env":"TINYASR_RAG_KEY","dataset":"demo"},
+    "weknora": {"type":"weknora","url":"https://wk.example.org","key_env":"WEKNORA_API_KEY","dataset":"demo"},
+    "http": {"type":"http","url":"https://kb.example.org/search","key_env":"TINYASR_HTTP_KEY"},
+    "mcp": {"type":"mcp","url":"https://kb.example.org/mcp","key_env":"TINYASR_MCP_KEY","tool":"knowledge_search"},
+    "qdrant": {
+      "type":"qdrant","url":"https://q.example.org","key_env":"TINYASR_QDRANT_KEY","collection":"demo",
+      "dimension":1536,"embedding":{"url":"https://embed.example.org","model":"text-embedding-3-small","key_env":"TINYASR_EMBED_KEY"}
+    },
+    "milvus": {
+      "type":"milvus","url":"https://m.example.org","key_env":"TINYASR_MILVUS_KEY","collection":"demo",
+      "dimension":1536,"embedding":{"url":"https://embed.example.org","model":"text-embedding-3-small","key_env":"TINYASR_EMBED_KEY"}
+    }
+  }
+}

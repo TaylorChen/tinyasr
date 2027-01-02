@@ -25,7 +25,29 @@ cargo build --release --offline --bin tinyasr
 
 当前 CLI 固定简体中文，读取第一条音轨。时间为模型估计值，从解码音频起点计算。批量不递归，同名目标发生冲突时拒绝覆盖，请更换输出目录。
 
-## 离线知识库纠错
+## 直接从知识库纠错，无需 TSV
+
+默认仅离线转写。直接检索需要 Python 3.9+ 标准库，适配器随二进制嵌入。macOS 使用系统普通话拼音转换，其他 Unix 平台仅生成文本相似候选。先用仓库自带的合成资料试跑，默认只在报告里给建议。原文已正确时可能没有候选。
+
+```sh
+./target/release/tinyasr "课程.mp4" --kb-config kb-examples/config.json --format all --output-dir 检索
+./target/release/tinyasr --batch 录音目录 --kb-config kb-examples/config.json --format all --output-dir 批量检索
+```
+
+编辑[完整示例](kb-examples/config.json)中的 `enabled` 数组选择来源，例如 `["wiki","csv"]`。只读取所选来源，默认仅启用本地 JSON。请使用自己审核过的配置，确认地址、权限和允许外发的内容后再开启网络服务。
+
+| 来源 | 配置中的名称 |
+| --- | --- |
+| 本地文件和索引 | `json`、`csv`、`wiki`（Markdown 目录）、`sqlite`（FTS5） |
+| 搜索与知识库 | `elasticsearch`、`dify`、`ragflow`、`weknora` |
+| 向量库 | `qdrant`、`milvus`，另需兼容的 embedding 服务 |
+| 接口与工具 | `http`、`mcp`（Streamable HTTP） |
+
+- 默认 `scope: keywords` 仅查询短关键词。选择 `sentence` 或 `paragraph` 会发送句子或连续句组。密钥用环境变量，禁用重定向。可选 LLM 默认关闭，开启后会额外发送歧义词和候选。
+- 默认 `mode: review`。可选 `auto` 或条件更严的 `hybrid`。按检索片段构造临时术语索引，结合邻字、文本相似度和拼音筛选。数字、单位、否定、风险标记和重叠候选受保护。误识别、多音字和不可信资料仍可能导致错误，重要内容请人工核对。
+- 每个输入另存 `*.corrections.json`，含原文、时间轴、来源、候选和处理状态。服务异常保留原文并告警。详见[配置、各服务协议、限制与测试](CLI.zh-CN.md#直接检索配置)。
+
+## 离线 TSV 纠错
 
 默认不纠错、不联网。准备 UTF-8 词表，每行用制表符分隔模式、原词、建议和可选的同句关键词。空行和以 `#` 开头的行会跳过。以下仅用于演示，先在空目录中准备输出，已有文件不会被覆盖。
 
@@ -43,13 +65,19 @@ printf 'auto\t转鞋\t转写\t语音\nreview\t语音转写\t语音识别\n' > �
 
 ## 可选的腾讯 WeKnora 检索
 
-远端只提供待审参考。先在可信环境中设置 `WEKNORA_URL`（服务根地址，使用 HTTPS，仅本机回环允许 HTTP）、`WEKNORA_API_KEY`（有目标空间检索权限的空间 Key）和 `WEKNORA_KB_ID`（示例命令引用的单个知识库 ID）。密钥通过环境注入，请勿写入命令、词表或仓库。需要系统已有的 Python 3.8+ 标准库，适配器已嵌入程序，无需 pip。仅在确认命中词可以发送给该服务及其配置的模型服务后运行。
+搭配 TSV 时远端只提供待审参考。先在可信环境中设置 `WEKNORA_URL`（服务根地址，使用 HTTPS，仅本机回环允许 HTTP）、`WEKNORA_API_KEY`（有目标空间检索权限的空间 Key）和 `WEKNORA_KB_ID`（示例命令引用的单个知识库 ID）。密钥通过环境注入，请勿写入命令、词表或仓库。需要系统已有的 Python 3.8+ 标准库，适配器已嵌入程序，无需 pip。仅在确认命中词可以发送给该服务及其配置的模型服务后运行。
 
 ```sh
 ./target/release/tinyasr "课程.mp4" --kb 示例.tsv --weknora "${WEKNORA_KB_ID:?}" --format all --output-dir 远端校对
 ```
 
-仅显式加 `--weknora` 时，对每个文件按出现顺序发送至多 8 个去重的命中原词，无命中则不请求。不会附带音频、文件名、句子或完整词表。每词请求 3 条，响应最多 256 KiB，每条保留最多 160 字的参考片段和来源（库 ID、分块 ID），同词相同结果去重。单次套接字超时 3 秒，适配进程总时限 15 秒，不跟随重定向。远端资料不会触发自动替换。
+上述 TSV 联用方式对每个文件按出现顺序发送至多 8 个去重的命中原词，无命中则不请求。不会附带音频、文件名、句子或完整词表。每词请求 3 条，响应最多 256 KiB，每条保留最多 160 字的参考片段和来源（库 ID、分块 ID），同词相同结果去重。单次套接字超时 3 秒，适配进程总时限 15 秒，不跟随重定向。远端资料不会触发自动替换。
+
+也可单独使用以下命令，按直接检索的默认关键词策略生成待审建议，无需 TSV。
+
+```sh
+./target/release/tinyasr "课程.mp4" --weknora "${WEKNORA_KB_ID:?}" --format all --output-dir 直接远端
+```
 
 协议按 [WeKnora v0.9.3 Swagger](https://github.com/Tencent/WeKnora/blob/v0.9.3/docs/swagger.json)、[路由](https://github.com/Tencent/WeKnora/blob/v0.9.3/internal/router/routes_chat.go) 和[处理器](https://github.com/Tencent/WeKnora/blob/v0.9.3/internal/handler/session/qa.go) 实现。使用 `X-API-Key` 调用 `POST /api/v1/knowledge-search`，请求含 `query`、`knowledge_base_ids`、`match_count`，读取 `success` 和 `data[].id/content`。仅用本地 mock 验证协议，其他版本与真实部署需单独验证。
 
@@ -58,6 +86,7 @@ printf 'auto\t转鞋\t转写\t语音\nreview\t语音转写\t语音识别\n' > �
 ```sh
 cargo test --offline
 python3 tests/weknora.py
+python3 tests/direct.py
 ```
 
-第二条仅在回环地址模拟服务。新增检索源可参考 [Retriever、Glossary 和 WeKnora](src/bin/tinyasr/render/correction.rs)，将候选和来源交给统一审核逻辑。CLI 不新增 Cargo 依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。
+两项 Python 测试仅在本机回环地址模拟外部服务。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。CLI 不新增 Cargo 依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。

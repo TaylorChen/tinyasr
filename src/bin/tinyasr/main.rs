@@ -10,12 +10,13 @@ use tinyasr::{Models, Transcription, Word};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="用法：tinyasr [--format txt|md|srt|vtt|json|all] [--timestamps] [--model-dir 目录] 输入 [输出文件]
       tinyasr --batch 目录 [--format all] [--output-dir 目录]
-可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。仅 --weknora 联网检索命中词。
+可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。单用 --weknora ID 或 --kb-config 配置.json 可直接检索。默认离线。
 默认在原目录生成同名 TXT，不覆盖已有文件。--timestamps 为 TXT 和 Markdown 添加句级时间。";
 const FORMATS: [&str; 5] = ["txt", "md", "srt", "vtt", "json"];
 
 #[derive(Default)]
 struct Options {
+    config: Option<PathBuf>,
     kb: Option<PathBuf>,
     weknora: Option<String>,
     batch: bool,
@@ -24,6 +25,12 @@ struct Options {
     models: Option<PathBuf>,
     dir: Option<PathBuf>,
     paths: Vec<PathBuf>,
+}
+
+impl Options {
+    fn correction_enabled(&self) -> bool {
+        self.kb.is_some() || self.weknora.is_some() || self.config.is_some()
+    }
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -37,6 +44,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
             "--format" => o.format = args.next().ok_or("缺少格式")?.to_lowercase(),
             "--model-dir" => o.models = Some(args.next().ok_or("缺少模型目录")?.into()),
             "--output-dir" => o.dir = Some(args.next().ok_or("缺少输出目录")?.into()),
+            "--kb-config" => o.config = Some(args.next().ok_or("缺少配置")?.into()),
             "--kb" => o.kb = Some(args.next().ok_or("缺少词表")?.into()),
             "--weknora" => o.weknora = Some(args.next().ok_or("缺少知识库 ID")?),
             "--batch" => o.batch = true,
@@ -66,8 +74,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
     {
         return Err(HELP.into());
     }
-    if o.weknora.is_some() && o.kb.is_none() {
-        return Err("--weknora 需指定 --kb".into());
+    if o.config.is_some() && (o.kb.is_some() || o.weknora.is_some()) {
+        return Err("--kb-config 与 --kb、--weknora 互斥".into());
     }
     Ok(o)
 }
@@ -118,7 +126,8 @@ fn inputs(o: &Options) -> Result<Vec<PathBuf>> {
 fn recognize(models: &Models, path: &Path) -> Result<(Vec<Word>, u64)> {
     let mut t = Transcription::new(models, "zh-Hans", 4)?;
     let mut child = Command::new("ffmpeg")
-        .env_remove("WEKNORA_API_KEY")
+        .env_clear()
+        .env("PATH", env::var_os("PATH").unwrap_or_default())
         .args([
             "-nostdin",
             "-v",
@@ -188,7 +197,7 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
         }
         outputs.push((fmt, path));
     }
-    if o.kb.is_some() {
+    if o.correction_enabled() {
         let path = outputs[0].1.with_extension("corrections.json");
         if path.try_exists()? || path == outputs[0].1 {
             return Err(format!("报告路径冲突 {}", path.display()).into());
@@ -198,9 +207,9 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
     eprintln!("正在识别 {}", input.display());
     let (words, duration) = recognize(models, input)?;
     let mut doc = render::Document::new(words, duration)?;
-    let report =
-        o.kb.as_ref()
-            .map(|kb| doc.correct(kb, o.weknora.as_deref()));
+    let report = o
+        .correction_enabled()
+        .then(|| doc.correct(o.kb.as_deref(), o.weknora.as_deref(), o.config.as_deref()));
 
     let mut created = Vec::new();
     for (fmt, path) in &outputs {
@@ -293,6 +302,24 @@ mod tests {
         assert_eq!(old.paths[1], Path::new("输出.txt"));
         let batch = options("--batch 目录 --timestamps --format all").unwrap();
         assert!(batch.batch && batch.timestamps);
+    }
+    #[test]
+    fn explicit_sources() {
+        assert!(!options("a").unwrap().correction_enabled());
+        for args in [
+            "--weknora demo a",
+            "--kb-config demo.json a",
+            "--kb x --weknora demo a",
+        ] {
+            assert!(options(args).unwrap().correction_enabled());
+        }
+        for args in [
+            "--kb-config",
+            "--kb-config x --kb y a",
+            "--weknora id --kb-config x a",
+        ] {
+            assert!(options(args).is_err());
+        }
     }
     #[test]
     fn rejects_ambiguous_output() {

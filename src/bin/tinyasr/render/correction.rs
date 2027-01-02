@@ -8,6 +8,7 @@ use std::{
 
 #[derive(PartialEq, Eq)]
 struct Candidate {
+    sentence: Option<usize>,
     term: String,
     suggestion: String,
     source: String,
@@ -45,9 +46,62 @@ impl Retriever for Glossary<'_> {
                 return Err("词表格式错误或超过限额");
             }
             rules.push(Candidate {
+                sentence: None,
                 term: term.into(),
                 suggestion: suggestion.into(),
                 source: format!("local:{}", i + 1),
+                context: context.into(),
+                approved: mode == "auto",
+            });
+        }
+        Ok(rules)
+    }
+}
+
+// 进程只接收句子与配置位置。校验完整输出后才允许修改时间轴。
+struct Direct<'a> {
+    config: Option<&'a Path>,
+    kb: Option<&'a str>,
+    sentences: String,
+}
+
+impl Retriever for Direct<'_> {
+    fn retrieve(&self, _: &[&str]) -> Result<Vec<Candidate>, &'static str> {
+        const ERROR: &str = "直接检索失败，请检查 Python、配置、权限、超时、向量维度和响应格式";
+        let mut child = Command::new("python3")
+            .args(["-I", "-X", "utf8", "-c", include_str!("direct.py")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ERROR)?;
+        let config = self.config.and_then(Path::to_str).unwrap_or("");
+        let written = writeln!(
+            child.stdin.take().unwrap(),
+            "[{}, {}, [{}]]",
+            quote(config),
+            quote(self.kb.unwrap_or("")),
+            self.sentences
+        );
+        let output = child.wait_with_output().map_err(|_| ERROR)?;
+        if written.is_err() || !output.status.success() {
+            return Err(ERROR);
+        }
+        let mut rules = Vec::new();
+        for line in std::str::from_utf8(&output.stdout)
+            .map_err(|_| ERROR)?
+            .lines()
+        {
+            let [index, term, suggestion, source, context, mode] =
+                line.split('\t').collect::<Vec<_>>()[..]
+            else {
+                return Err(ERROR);
+            };
+            rules.push(Candidate {
+                sentence: Some(index.parse().map_err(|_| ERROR)?),
+                term: term.into(),
+                suggestion: suggestion.into(),
+                source: source.into(),
                 context: context.into(),
                 approved: mode == "auto",
             });
@@ -90,6 +144,7 @@ impl Retriever for WeKnora<'_> {
                 return Err(ERROR);
             };
             let item = Candidate {
+                sentence: None,
                 term: term.into(),
                 suggestion: text.into(),
                 source: format!("weknora:{}:{id}", self.0),
@@ -106,7 +161,7 @@ impl Retriever for WeKnora<'_> {
 
 // 自动规则只允许普通汉字。风险标记检查整句，避免局部替换改变限定条件。
 fn risky(text: &str) -> bool {
-    text.chars().any(|c| c.is_numeric() || "零〇一二两三四五六七八九十百千万亿半点分之克升毫微米秒时片粒支次度元岁年月日天倍成斤吨寸伏瓦赫安%％℃°不无非未没否勿禁莫免别拒缺除停忌误毒药病癌症死危血痛炎菌诊疗孕敏肝肾心肺针剂服糖压禁".contains(c))
+    text.chars().any(|c| c.is_numeric() || "零〇一二两三四五六七八九十百千万亿半点分之克升毫微米秒时片粒支次度元岁年月日天倍成斤吨寸伏瓦赫安%％℃°不无非未没否勿禁莫免别拒缺除停忌误毒药病癌症死危血痛炎菌诊疗孕敏肝肾心肺针剂服糖压阴阳患疗伤残亡急救麻醉".contains(c))
     || text.split(|c:char| !c.is_ascii_alphabetic()).any(|s|matches!(s.to_ascii_lowercase().as_str(),"mg"|"g"|"kg"|"ml"|"l"|"mm"|"cm"|"m"|"km"|"hz"|"iu"|"ug"|"not"|"no"))
 }
 
@@ -121,11 +176,14 @@ struct Hit<'a> {
 fn hits<'a>(words: &[Token], rules: &'a [Candidate]) -> Vec<Hit<'a>> {
     let mut found = Vec::new();
     let mut offset = 0;
-    for sentence in words.chunk_by(super::same_sentence) {
+    for (index, sentence) in words.chunk_by(super::same_sentence).enumerate() {
         let text = join(sentence);
         let risk = risky(&text);
         for rule in rules {
-            if !text.contains(&rule.term) || !text.contains(&rule.context) {
+            if rule.sentence.is_some_and(|i| i != index)
+                || !text.contains(&rule.term)
+                || !text.contains(&rule.context)
+            {
                 continue;
             }
             for i in 0..sentence.len() {
@@ -236,13 +294,35 @@ impl Document {
         Ok(records.join(","))
     }
 
-    pub(crate) fn correct(&mut self, path: &Path, kb: Option<&str>) -> String {
+    pub(crate) fn correct(
+        &mut self,
+        path: Option<&Path>,
+        kb: Option<&str>,
+        config: Option<&Path>,
+    ) -> String {
         let original = self.json();
         let remote = kb.map(WeKnora);
-        let (records, error) = match self.apply(
-            &Glossary(path),
-            remote.as_ref().map(|r| r as &dyn Retriever),
-        ) {
+        let result = if let Some(path) = path {
+            self.apply(
+                &Glossary(path),
+                remote.as_ref().map(|r| r as &dyn Retriever),
+            )
+        } else {
+            let sentences = self
+                .sentences()
+                .map(|s| quote(&join(s)))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.apply(
+                &Direct {
+                    config,
+                    kb,
+                    sentences,
+                },
+                None,
+            )
+        };
+        let (records, error) = match result {
             Ok(records) => (records, "null".into()),
             Err(reason) => {
                 eprintln!("纠错未执行，保留原文：{reason}");
@@ -263,6 +343,7 @@ mod tests {
                 .0
                 .iter()
                 .map(|&(term, suggestion, context, approved)| Candidate {
+                    sentence: None,
                     term: term.into(),
                     suggestion: suggestion.into(),
                     context: context.into(),
@@ -318,6 +399,8 @@ mod tests {
             "转鞋禁忌",
             "转鞋药",
             "转鞋阴性不明",
+            "转鞋阳性",
+            "转鞋急救",
         ] {
             let mut d = document(text);
             assert!(

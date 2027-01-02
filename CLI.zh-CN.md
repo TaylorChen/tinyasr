@@ -21,13 +21,13 @@ cargo build --offline --release --bin tinyasr
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v2"
+  dest="$HOME/tinyasr/cli-v3"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v1/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v2/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -39,11 +39,11 @@ cargo build --offline --release --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v1/tinyasr"
+  test -x "$HOME/tinyasr/cli-v2/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v2/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v1/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v3/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v2/tinyasr" "$p"
   done
 )
 ```
@@ -67,3 +67,59 @@ tinyasr -- -开头的文件.wav
 - 取首条音轨，解码为 16 kHz 单声道，按一秒分块送入模型，结束时排空剩余结果。固定简体中文、5 线程、beam 4。时间相对解码音频起点，未补偿容器中的音轨偏移。
 - `--timestamps` 给 TXT 和 Markdown 每句添加起止时间。JSON 始终包含全文 text、解码时长 duration_ms、词 words 和句 sentences。start_ms、end_ms 是模型时间取整后的毫秒值，限制在音频范围内并裁掉与前词的重叠。中文词级单元通常为单字，逐项拼接 before 和 text 可还原全文。按句末标点、TinyPar 换行或至少一秒的停顿断句，句子取首尾词时间。
 - SRT 和 WebVTT 始终带时间。长句按词边界拆分，每条最多两行，每行目标 18 个全角字符或 3.5 秒，优先在标点处换行，不拆单个长词。字幕时间取对应首尾词，模型时间属于估计值。
+
+## 直接检索配置
+
+使用 `--kb-config kb-examples/config.json`，与 `--kb` 和 `--weknora` 互斥。配置不自动加载。单独 `--weknora ID` 等价于仅开启 WeKnora、关键词查询和待审，读取 `WEKNORA_URL`、`WEKNORA_API_KEY`。旧 `--kb 文件.tsv` 和 `--kb 文件.tsv --weknora ID` 沿用[词表规则与参考片段](README.md#离线-tsv-纠错)。
+
+1. 复制整个 [kb-examples](kb-examples/) 目录到可信位置。配置文件须为 UTF-8 JSON，最大 64 KiB。文件路径相对于配置文件所在目录。每个输入文件重新读配置和建立索引。
+2. 将 `enabled` 设为要启用的名称数组，如 `["csv"]`、`["wiki","sqlite"]` 或 `["dify"]`。名称须对应 `sources` 里的键，最多 12 个、不重复，未选来源不读取数据或密钥。配置层和选中服务拒绝未知字段。不要从检索结果导入配置。
+3. 对网络来源替换示例地址、集合或库 ID，并在进程启动前通过安全渠道注入对应 `key_env` 指定的密钥。仅支持 `TINYASR_*_KEY` 和 WeKnora 专用变量。使用 HTTPS，仅回环可用 HTTP，不接受 URL 用户信息、查询参数、片段或重定向。各 URL 填服务根地址，HTTP 和 MCP 填完整端点。仅给检索权限，单独审计服务端模型、日志及数据留存。
+4. 使用全新输出目录运行 [README 的命令](README.md#直接从知识库纠错无需-tsv)。先检查报告的 `error`、`original`、`records`，确认召回质量后再决定是否更改模式。即使检索失败，成功写出原始转写仍返回零。
+
+### 本地来源
+
+| 名称 | 示例与要求 |
+| --- | --- |
+| json | [数组示例](kb-examples/data.json)，每项含 id 和 content，正文是普通段落，无需错误词映射。 |
+| csv | [表格示例](kb-examples/data.csv)，首行严格为 id,content，支持标准 CSV 引号。 |
+| wiki | [Markdown 示例](kb-examples/wiki/demo.md)，递归读取 .md 非空行，来源为相对文件名和行号。拒绝文件软链接和目录外文件。 |
+| sqlite | 使用只读 [FTS5](https://www.sqlite.org/fts5.html) 表 docs，content 存正文，rowid 标识来源。用二、三字片段 MATCH，按 rank 排序。中文建议使用 trigram，少于三字的查询可能无结果。 |
+
+在新复制的示例目录内，可执行下列命令创建独立演示库。需要带 FTS5 trigram 的 SQLite 3.34+ 和 sqlite3 命令。随后在配置里选 `["sqlite"]`。
+
+```sh
+test ! -e demo.db && sqlite3 demo.db < init.sql
+```
+
+JSON、CSV 单文件及 Wiki 合计各限 16 MiB，单篇 Markdown 限 2 MiB。按 160 字切片、重叠 16 字，最多 50000 片，以相同双字片段数量排序。索引在内存中，建议先选小目录。数据库和配置必须来自可信来源。
+
+### 服务与协议
+
+[可直接编辑的全部来源配置](kb-examples/config.json)逐项列出了 URL、密钥变量、模型、库名及维度。下面列出适配范围，外部服务以合成数据在本机回环模拟，未对真实租户、召回质量或所有版本做验收。
+
+| 名称 | 请求、鉴权和返回字段 |
+| --- | --- |
+| elasticsearch | [Elasticsearch v9 Search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search)，ApiKey，POST /{index}/_search，match content，读取 hits.hits 的 _id、_source.content。 |
+| dify | [Dify Classic v1](https://docs.dify.ai/en/api-reference/knowledge-bases/retrieve-chunks-from-a-knowledge-base-test-retrieval)，Bearer，POST /v1/datasets/{dataset}/retrieve，内部知识库语义检索，records[].segment.id/content。 |
+| ragflow | [RAGFlow API v1](https://ragflow.io/docs/http_api_reference)，Bearer，POST /api/v1/retrieval，question、dataset_ids，读取 data.chunks[].id/content。 |
+| weknora | [腾讯 WeKnora v0.9.3](https://github.com/Tencent/WeKnora/blob/v0.9.3/docs/swagger.json)，X-API-Key，POST /api/v1/knowledge-search，query、knowledge_base_ids，读取 data[].id/content。 |
+| qdrant | [Qdrant Query Points，1.10+](https://api.qdrant.tech/api-reference/search/query-points)，api-key，POST /collections/{collection}/points/query，默认未命名向量，读取 result.points[].id 和 payload.content。 |
+| milvus | [Milvus 2.5 REST v2](https://milvus.io/api-reference/restful/v2.5.x/v2/Vector%20%28v2%29/Search.md)，Bearer，POST /v2/vectordb/entities/search，默认数据库、单向量字段，主键 id，读取 data[].id/content。 |
+| http | 自定义 JSON 契约，Bearer，POST 完整 URL，发送 `{"query":"语音","limit":3}`，返回 `{"results":[{"id":"a","content":"语音转写"}]}`。 |
+| mcp | [Streamable HTTP 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)，Bearer。initialize、notifications/initialized、tools/list、[tools/call](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)，只支持首屏声明且接受 query 字符串的 search、knowledge_search 或 retrieve，读取文本块。支持 JSON 和 SSE，带会话 ID 时最后尝试 DELETE，允许服务器返回 405。只连接可信只读工具，不支持 stdio、任意命令或服务端回调。 |
+
+向量库另需配置 embedding 的 url、model 和 key_env。调用兼容 [OpenAI Embeddings](https://developers.openai.com/api/reference/resources/embeddings/methods/create) 的 POST /v1/embeddings，Bearer，输入当前查询，返回 data[0].embedding。与建库使用相同模型，dimension 填实际集合维度。客户端在查询前校验向量长度和每个数值的有限性，未自动探测集合元数据。相同端点、模型、密钥变量与查询复用本文件的向量。
+
+### 纠错与外发范围
+
+- `scope` 默认 keywords，从常见提示词和标点切分的中文片段截取 2 至 4 字短词。sentence 每句最多 160 字，paragraph 按连续三句分组、最多 480 字。每文件按顺序至多 8 个去重查询，每来源每次最多取 3 条、各保留前 160 字。长文后段可能没有检索覆盖。短词也可能包含敏感信息。不会发送音频、路径和时间轴。
+- 相同片段保留首个来源。临时索引比较 2 至 4 字窗口，仅考虑相差一个汉字且读音相同，或四字中三字相同的候选。macOS 用 CoreFoundation 单字普通话读音，忽略声调，多音字可能出错。其他 Unix 上仅四字文本相似待审。需要 Python 3.9+，不需 pip，Windows 未支持。
+- `mode` 默认 review 全部待审。auto 仅接受唯一、同音、至少有两个匹配邻字的建议。hybrid 进一步要求四字窗口且差异字左右都有匹配。重叠冲突、数字单位、否定及风险词统一交由 Rust 保护。保护为启发式，服务返回的数据不能作为指令执行。自动模式仍可能误改，敏感场景请用 review。
+- 不配置 llm 时不调用模型消歧。需要时在顶层加入下列字段，另行设置密钥。兼容 [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 的 POST /v1/chat/completions，最多 3 次，只发送原短词及 2 至 8 个候选，返回值只能是候选下标。推荐项在来源末尾标注 LLM推荐，歧义保留人工复核。即使只选本地来源，加此字段也会允许发送这些短词和候选。
+
+```json
+{"llm":{"url":"https://llm.example.org","model":"demo","key_env":"TINYASR_LLM_KEY"}}
+```
+
+- 单次套接字超时 3 秒，响应上限 256 KiB。每文件适配器约 25 秒，MCP 清理另留至多 4 秒。任一选中服务失败、格式异常、密钥回显或 LLM 越界时，丢弃本文件全部建议，保留原文并告警。报告可能包含原文、术语和资料 ID，请妥善存放。单文件最多处理 256 组句内短词。
