@@ -11,7 +11,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="用法：tinyasr [--format txt|md|srt|vtt|json|all] [--timestamps] [--model-dir 目录] 输入 [输出文件]
       tinyasr --batch 目录 [--format all] [--output-dir 目录]
 可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。单用 --weknora ID 或 --kb-config 配置.json 可直接检索。默认离线。
-可选 --confidence [--confidence-threshold 0.7] [--max-queries 8]，将原始概率与检索明细写入 corrections.json。
+可选 --confidence [--confidence-threshold 0.7] [--max-queries N（纯本地默认 128，其他默认 8）]，将原始概率与检索明细写入 corrections.json。
 默认在原目录生成同名 TXT，不覆盖已有文件。--timestamps 为 TXT 和 Markdown 添加句级时间。";
 const FORMATS: [&str; 5] = ["txt", "md", "srt", "vtt", "json"];
 

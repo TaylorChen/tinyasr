@@ -274,6 +274,7 @@ def provider(s, root, embeddings):
             yield search
     else:
         index = collections.defaultdict(list)
+        sounds = collections.defaultdict(list)
         chunks = []
         for ident, text in documents(kind, (root / s["path"]).resolve()):
             require(isinstance(text, str) and text.strip())
@@ -282,10 +283,15 @@ def provider(s, root, embeddings):
                 require(len(chunks) < 50000)
                 for g in grams(chunk):
                     index[g].append(len(chunks))
+                if s.get("_phonetic") and 3 <= len(chunk) <= 16 and HAN.fullmatch(chunk):
+                    sounds[phonetic(chunk)].append(len(chunks))
                 chunks.append((ident, chunk))
 
         def search(q):
             counts = collections.Counter(i for g in sorted(grams(q)) for i in index.get(g, []))
+            for i in (sounds.get(phonetic(q), []) if sounds else ()):
+                if sum(a != b for a, b in zip(q, chunks[i][1])) == 1:
+                    counts[i] += len(q)
             return [chunks[i] for i, _ in counts.most_common(3)]
         yield search
 
@@ -327,7 +333,111 @@ def core_foundation():
     return cf
 
 
-def plan(sentences, data, scope, threshold, budget, enabled, audit):
+PARTICLES = set("的了呢啊吗吧呀哦嗯着过也就都还很是和在这那个")
+UNITS = set("克升毫微米秒时片粒支次度元岁年月日天倍斤吨寸伏瓦赫安")
+LOCKED = UNITS | set("零〇一二两三四五六七八九十百千万亿半点不无非未没否勿禁莫免别拒缺除停忌")
+WEIGHTS = dict(uncertainty=.3, term=.3, phonetic=.2, context=.1, consistency=.1)
+
+
+def phonetic(text):
+    return tuple(map(sound, text))
+
+
+class Lexicon:
+    """索引独立词条，文档中的任意子串不视作规范词。"""
+    def __init__(self, sources, root):
+        self.by_sound = collections.defaultdict(set)
+        self.valid = set()
+        for source in sources:
+            if source["type"] == "sqlite":
+                continue
+            for _, text in documents(source["type"], (root/source["path"]).resolve()):
+                if 2 <= len(text) <= 16 and HAN.fullmatch(text):
+                    self.valid.add(text)
+                    require(len(self.valid) <= 50000)
+                    self.by_sound[phonetic(text)].add(text)
+        self.lengths = sorted({2, 3, 4} | {len(t) for t in self.valid})
+
+    def scan(self, sentences):
+        occurrences = collections.Counter()
+        groups = collections.defaultdict(set)
+        protected = set()
+        spans = []
+        for n, text in enumerate(sentences):
+            for m in HAN.finditer(text):
+                sounds = phonetic(m[0])
+                for size in self.lengths:
+                    for i in range(len(sounds)-size+1):
+                        key = sounds[i:i+size]
+                        if size > 4 and key not in self.by_sound:
+                            continue
+                        pos = m.start()+i
+                        q = text[pos:pos+size]
+                        occurrences[q] += 1
+                        groups[key].add(q)
+                        if q in self.valid:
+                            protected.update((n, j) for j in range(pos, pos+size))
+                        elif size >= 3 and key in self.by_sound:
+                            spans.append((n, pos, q, key))
+        self.frequency = occurrences
+        self.variants = groups
+        self.matches = collections.defaultdict(list)
+        self.protected = protected
+        for n, pos, q, key in spans:
+            for target in sorted(self.by_sound[key]):
+                diff = [j for j, c in enumerate(q) if c != target[j]]
+                if len(diff) != 1:
+                    continue
+                j = diff[0]
+                if (n, pos+j) in protected or q[j] in LOCKED:
+                    continue
+                # 单位等敏感字仅允许完整长词有原文佐证且不紧跟数量时进入待审。
+                if target[j] in LOCKED and (target[j] not in UNITS
+                                            or not occurrences[target] or len(q) < 4
+                                            or not j or q[j-1].isnumeric()):
+                    continue
+                self.matches[n, pos+j].append((pos, q, target, occurrences[target]))
+
+
+def rank_local(sentences, regions, unique, locations, lex):
+    lex.scan(sentences)
+    def consistency(q):
+        return min(1, (lex.frequency[q]-1 + len(lex.variants[phonetic(q)])-1)/2)
+
+    for item in unique.values():
+        item.update(score=0, features={})
+    for r in regions:
+        n = r["sentence"]
+        text = sentences[n]
+        for a, b, p in r["low"]:
+            for j in range(a, b):
+                weak = text[j] in PARTICLES
+                options = [(None, q, None, 0)
+                           for q in r["queries"] if len(q) <= 4
+                           if (n, j) in locations[q]]
+                options += lex.matches[n, j]
+                for pos, q, target, count in options:
+                    if target:
+                        locations[q].add((n, j))
+                        if q not in r["queries"]:
+                            r["queries"].append(q)
+                            r.pop("skip", None)
+                    item = unique.setdefault(q, dict(query=q, score=-1))
+                    anchored = target is not None
+                    features = dict(uncertainty=(1-p)*(.25 if weak and not target else 1),
+                                    term=min(1, len(q)/4) if target else 0,
+                                    phonetic=int(bool(target)),
+                                    context=float(bool(anchored and (count or 0 < j-pos < len(q)-1))),
+                                    consistency=consistency(q))
+                    score = sum(WEIGHTS[k]*v for k, v in features.items())
+                    if score > item["score"]:
+                        item.update(score=score, features=features, probability=p,
+                                    occurrences=lex.frequency[q], variants=len(lex.variants[phonetic(q)]),
+                                    target_occurrences=count,
+                                    start_ms=r["start_ms"], sentence=n, target=target)
+
+
+def plan(sentences, data, scope, threshold, budget, enabled, audit, lex=None):
     """按原始输出顺序记录证据，先扫描完整时间轴，再对唯一查询排序。"""
     words = data["words"]["words"]
     trace = data["trace"] or [[] for _ in words]
@@ -417,7 +527,9 @@ def plan(sentences, data, scope, threshold, budget, enabled, audit):
         for q, score in choices.items():
             if q not in unique or unique[q]["probability"] > score:
                 unique[q] = dict(query=q, probability=score, start_ms=r["start_ms"], sentence=n)
-    ranked = sorted(unique.values(), key=lambda x: (x["probability"], x["start_ms"]))
+    if lex:
+        rank_local(sentences, regions, unique, locations, lex)
+    ranked = sorted(unique.values(), key=lambda x: (-x.get("score", 0), x["probability"], x["start_ms"]))
     audit["queries"] = ranked
     audit["duplicates"] = sum(len(r["queries"]) for r in regions)-len(ranked)
     for i, item in enumerate(ranked):
@@ -547,25 +659,29 @@ def run(config, kb, sentences):
     scope, mode = opts.get("scope", "keywords"), opts.get("mode", "review")
     require(scope in ("keywords", "sentence", "paragraph") and mode in ("review", "auto", "hybrid"))
     allowed = None
+    for name in enabled:
+        require(re.fullmatch("[a-zA-Z0-9_-]{1,48}", name))
+        require("type" in sources[name] and sources[name]["type"] in LOCAL | set(FIELDS))
+        validate(sources[name])
+    local = bool(enabled) and all(sources[name]["type"] in LOCAL for name in enabled) and not opts.get("llm")
+    lex = None
     if active:
         threshold = opts.get("confidence_threshold", 0.7)
-        budget = opts.get("max_queries", 8)
+        budget = opts.get("max_queries", 128 if local else 8)
         require(type(threshold) in (int, float) and 0 <= threshold <= 1
                 and type(budget) is int and 0 <= budget <= 256)
         if data["threshold"] is not None:
             threshold = data["threshold"]
         if data["budget"] is not None:
             budget = data["budget"]
-        terms, allowed = plan(sentences, data, scope, threshold, budget, enabled, AUDIT)
+        if local and budget and scope == "keywords" and sys.platform == "darwin":
+            lex = Lexicon([sources[name] for name in enabled], root)
+        terms, allowed = plan(sentences, data, scope, threshold, budget, enabled, AUDIT, lex)
     else:
         terms = list(queries(sentences, scope))
     llm = opts.get("llm")
     if llm is not None:
         validate(llm, True)
-    for name in enabled:
-        require(re.fullmatch("[a-zA-Z0-9_-]{1,48}", name))
-        require("type" in sources[name] and sources[name]["type"] in LOCAL | set(FIELDS))
-        validate(sources[name])
     if active and not terms:
         return
     results, embeddings = {}, {}
@@ -573,6 +689,8 @@ def run(config, kb, sentences):
         s = sources[name]
         if not terms and s["type"] not in LOCAL:
             continue
+        if lex:
+            s = dict(s, _phonetic=True)
         with provider(s, root, embeddings) as search:
             for q in terms:
                 if active:
@@ -586,8 +704,19 @@ def run(config, kb, sentences):
                     results.setdefault(content[:160], f"{s['type']}:{name}:{ident}")
                 if active:
                     call.update(status="hit" if rows else "miss", hits=len(rows))
-    table = glossary((src, text) for text, src in results.items())
+    if lex:
+        allowed -= lex.protected
+    table = glossary((src, text) for text, src in results.items()
+                     if not lex or src.startswith("sqlite:") or text not in lex.valid)
     output = []
+    if lex:
+        selected = set(terms)
+        for point in sorted(allowed):
+            for pos, q, target, _ in lex.matches[point]:
+                if q in selected and target in results:
+                    line = "\t".join((f"{point[0]}:{pos}", q, target, results[target], q, "review"))
+                    require(not any(key in line for key in SECRETS))
+                    output.append(line)
     for row in candidates(sentences, table, mode, llm, allowed):
         line = "\t".join(map(str, row))
         require(not any(key in line for key in SECRETS))

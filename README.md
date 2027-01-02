@@ -49,12 +49,19 @@ cargo build --release --offline --bin tinyasr
 
 ## 低分片段与按需检索
 
-在仓库根目录试跑以下命令。第一条离线生成原文和概率报告，第二条仅查询示例中的本地 JSON。需要 Python 3.9+ 标准库，无需安装 Python 包。
+在仓库根目录试跑以下命令。第一条离线生成原文和概率报告，后两条仅查询示例中的本地 JSON，分别使用默认预算和显式上限。需要 Python 3.9+ 标准库，无需安装 Python 包。
 
 ```sh
 ./target/release/tinyasr "课程.mp4" --confidence --output-dir 评分
+./target/release/tinyasr "课程.mp4" --confidence --kb-config kb-examples/config.json --output-dir 本地排序
 ./target/release/tinyasr "课程.mp4" --confidence-threshold 0.7 --max-queries 8 --kb-config kb-examples/config.json --format all --output-dir 低分检索
 ```
+
+**本地关键词排序**在 macOS 上启用。需要开启评分、使用默认的 `keywords` 范围、只选本地来源、关闭 LLM 且预算大于零。
+
+- 对 JSON、CSV 的独立词条和 Wiki 的独立行建立无声调拼音反向索引。保留已有的 2 至 16 字有效词，新增同音建议限 3 至 16 个连续汉字，只差一个低分字，双字同音不单独触发。新增建议仅待审，保留原文。SQLite 和普通长文仍按片段检索。
+- 按不确定性 30%、术语匹配 30%、拼音 20%、上下文 10% 和全文一致性 10% 排序。缺失项记零。没有术语证据时，常用虚词的不确定性降至四分之一，保留相关短语。全文重复和同音异写参与评分。详见[计算方法](CLI.zh-CN.md#本地关键词排序)。
+- 评分检索仅启用本地来源且未配置 LLM 时，每文件默认最多 128 个去重查询。混用远端或配置 LLM 时默认 8，不扩展外发关键词。显式 `--max-queries` 覆盖配置文件的 `max_queries`，范围 0 至 256，0 只评分。每个查询分别送到各启用来源，协议、向量化和模型请求另计。
 
 打开输出目录里的 `课程.corrections.json`。先看 `confidence.regions` 的低分时间段，再看 `queries` 和 `calls` 核实为什么查、查了哪些来源、是否命中，最后检查 `records` 中的建议。0.7 只是实验起点，模型概率未经校准，不能当作识别正确率。只有严格低于阈值的词触发候选，检索命中不会直接授权替换。默认不联网，未启用评分时沿用原有流程。详见[配置和统计口径](CLI.zh-CN.md#置信度报告)。
 
