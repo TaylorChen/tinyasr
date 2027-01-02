@@ -9,6 +9,14 @@
 | 字幕 | `--format srt` 或 `--format vtt`，按词时间切分，每条最多两行，优先在标点处换行。 |
 | 多格式与批量 | `--format all` 每个文件只识别一次，生成 TXT、Markdown、SRT、WebVTT 和 JSON。`--batch 目录` 顺序处理第一层常用音视频，失败后继续，最终返回非零。 |
 
+## 实时转写和本地服务
+
+- `tinyasr listen` 请求默认麦克风，Ctrl+C 停止。回放文件可用 `ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format json`。每条预览替换上一条，最终只保留 final。
+- `tinyasr serve` 仅监听 127.0.0.1:8080，支持健康检查、模型列表、OpenAI 常用 multipart 转写格式和自定义 WebSocket 实时转写。
+- `tinyasr mcp --root 录音目录` 通过 stdio 提供单文件、批量、字幕、置信度和本地词表纠错五个工具。
+
+新入口使用 POSIX、Python 3.10+ 标准库和本机 ffmpeg，HTTP 和 MCP 媒体解码需要 ffmpeg 支持 fd。默认离线，单段最多十分钟。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
+
 ## 快速开始
 
 需要支持 edition 2024 的 Rust/Cargo、PATH 中的 ffmpeg 和本地模型。将 `zh.tzf`、`silero_vad.onnx` 放在 `$HOME/tinyasr/models`，也可指定 `--model-dir`。同目录有 `tinypar.tpar` 时自动分段。CLI 不下载模型。详见[安装两个命令、输出规则和回退步骤](CLI.zh-CN.md)。

@@ -21,13 +21,13 @@ cargo build --offline --release --bin tinyasr
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v4"
+  dest="$HOME/tinyasr/cli-v5"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v3/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v4/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -39,11 +39,11 @@ cargo build --offline --release --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v3/tinyasr"
+  test -x "$HOME/tinyasr/cli-v4/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v4/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v3/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v5/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v4/tinyasr" "$p"
   done
 )
 ```
@@ -67,6 +67,69 @@ tinyasr -- -开头的文件.wav
 - 取首条音轨，解码为 16 kHz 单声道，按一秒分块送入模型，结束时排空剩余结果。固定简体中文、5 线程、beam 4。时间相对解码音频起点，未补偿容器中的音轨偏移。
 - `--timestamps` 给 TXT 和 Markdown 每句添加起止时间。JSON 始终包含全文 text、解码时长 duration_ms、词 words 和句 sentences。start_ms、end_ms 是模型时间取整后的毫秒值，限制在音频范围内并裁掉与前词的重叠。中文词级单元通常为单字，逐项拼接 before 和 text 可还原全文。按句末标点、TinyPar 换行或至少一秒的停顿断句，句子取首尾词时间。
 - SRT 和 WebVTT 始终带时间。长句按词边界拆分，每条最多两行，每行目标 18 个全角字符或 3.5 秒，优先在标点处换行，不拆单个长词。字幕时间取对应首尾词，模型时间属于估计值。
+
+## 实时转写、HTTP 与 MCP
+
+三个入口复用当前二进制中的中文模型和渲染器。需要 POSIX、Python 3.10+ 标准库及 ffmpeg，服务端媒体解码需要 [fd 协议](https://ffmpeg.org/ffmpeg-protocols.html#fd)，可用 `ffmpeg -protocols` 确认。支持相同的 `--model-dir` 和环境变量，始终离线。每次请求或会话单独加载模型。时间戳由模型估计，不含 OCR、说话人分离或独立强制对齐。
+
+### listen
+
+仅在确认有权采集后执行 `tinyasr listen`。默认请求麦克风，按 Ctrl+C 停止采集并排空。macOS 通过 AVFoundation，Linux 通过 PulseAudio。选择设备用 `--input 编号`。macOS 可用 `ffmpeg -hide_banner -f avfoundation -list_devices true -i ""` 枚举，列完后空输入报错属正常。系统声音需要已配置并路由好的回环输入，本工具不安装驱动、不修改路由。设备权限、编号和采集效果需在目标机确认。
+
+以下命令只回放文件。输入为无文件头的 16 kHz、单声道、小端有符号 16 位 PCM。结束时关闭写端，最后不足 100 ms 的完整样本也会排空。奇数字节、无语音、无输入超过 30 秒或超过 600 秒音频时失败。
+
+```sh
+ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format json
+ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format srt > 实时.srt
+```
+
+默认 txt，也支持 srt、vtt。预览带当前进度毫秒，写入 stderr，stdout 只写一次终稿。json 为逐行事件，`partial` 的 text 是完整预览快照，end_ms 是已输入时长。每次替换前一版，收到唯一 `final` 时用其全文、词句时间轴和 duration_ms 定稿。请勿拼接不同快照。实时 Session 与文件 Transcription 的上下文不同，结果可能有差异。
+
+### serve
+
+先运行 `tinyasr serve --port 8080`，在另一终端执行下列请求。仅绑定 IPv4 回环，不提供认证、跨域或公网服务。只在可信的单用户环境运行，其他本机进程也能请求。拒绝 Origin、非本机 Host、分块上传和客户端文件路径。每次仅处理一个连接，长会话会占用服务。健康检查确认进程响应，不能证明推理成功。
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/v1/models
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions -F model=tinyasr-zh -F file=@课程.mp4 -F language=zh -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+```
+
+按 [OpenAI 转写接口](https://platform.openai.com/docs/api-reference/audio/createTranscription) 和[模型列表](https://platform.openai.com/docs/api-reference/models/list)实现常用子集。multipart 需 file、model，兼容别名 whisper-1，实际仍跑本地中文模型。language 仅 zh，response_format 支持 json（默认，仅 text）、text、verbose_json（秒级时间，可选 word 和 segment）、srt、vtt。未实现 prompt、翻译、SSE 和云模型特有字段。未知参数返回错误。请求头和正文共 15 秒，连接空闲 10 秒，上传文件上限 25,000,000 字节。文件名忽略，临时文件通过描述符交给 ffmpeg，只开放 fd 协议和常见媒体容器，结束自动清理。
+
+实时端点 `ws://127.0.0.1:8080/v1/audio/stream` 是自定义 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455) 子集，供非浏览器客户端使用。按顺序发送带掩码的独立二进制帧（每帧至多 65535 字节，不支持分片或压缩），PCM 与 listen 相同。最后发送文本帧 `finish`，读取逐帧 JSON 快照和 final，服务端随后关闭。直接关闭表示取消。总连接上限 660 秒，音频上限 600 秒。见下方可执行客户端测试。
+
+### mcp
+
+启动 `tinyasr mcp --root 录音目录`，由客户端通过 stdio 驱动。按 [MCP 生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)、[传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)与[工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)实现。每行一条 UTF-8 JSON-RPC 消息，最多 65536 字节，超长报错后退出。协商 2025-11-25、2025-06-18、2025-03-26 或 2024-11-05。收到 initialized 后支持 tools/list、tools/call。工具结果在 content[0].text，字幕为正文，其他为 JSON 字符串。stdin EOF 退出。
+
+```sh
+tinyasr mcp --root 录音目录 <<'JSON'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"transcribe","arguments":{"path":"课程.mp4"}}}
+JSON
+```
+
+| 工具 | 参数与结果 |
+| --- | --- |
+| transcribe | path，返回全文和词句时间轴 |
+| batch | paths，1 至 4 项，依次处理，任一失败整批报错 |
+| subtitles | path、format（srt 或 vtt） |
+| confidence | path，返回原文及离线评分报告 |
+| correct | path、rules（最多 4096 字符的 TSV 字符串，如 `auto\t语音转鞋\t语音转写`），沿用下文风险审核，返回原文、记录和结果 |
+
+仅指定专用媒体目录。路径必须相对该目录，拒绝隐藏项、符号链接、非普通文件及未列出的扩展名。不会写回原文件，不接收外部配置、命令、URL 或输出路径。与下文用于检索的 MCP 客户端分开。HTTP 和 MCP 每文件至多 600 秒、25,000,000 字节，单文件处理限时 90 秒，MCP 整次工具调用限时 120 秒。按顺序处理，超时终止工作进程。服务不适合暴露给不可信网络。
+
+### 本机可运行示例
+
+在 macOS 仓库根目录执行。使用本机已有的 Tingting 语音和 Node.js 22.4+ 内置 WebSocket 客户端。脚本在临时目录生成合成音视频，按真实节奏回放 stdin 和模拟采集进程，执行 HTTP 请求、WebSocket 和独立 stdio 客户端的五个工具调用，退出时清理。不会请求真实麦克风。
+
+```sh
+cargo build --offline --release --bin tinyasr
+python3 tests/services.py target/release/tinyasr
+```
 
 ## 直接检索配置
 

@@ -1,4 +1,5 @@
 mod render;
+mod service;
 
 use std::{
     env, fs,
@@ -10,6 +11,7 @@ use tinyasr::{Models, Transcription, Word};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="用法：tinyasr [--format txt|md|srt|vtt|json|all] [--timestamps] [--model-dir 目录] 输入 [输出文件]
       tinyasr --batch 目录 [--format all] [--output-dir 目录]
+      tinyasr listen|serve|mcp --help （实时转写、本地 HTTP 或 MCP 服务）
 可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。单用 --weknora ID 或 --kb-config 配置.json 可直接检索。默认离线。
 可选 --confidence [--confidence-threshold 0.7] [--max-queries N（纯本地默认 128，其他默认 8）]，将原始概率与检索明细写入 corrections.json。
 默认在原目录生成同名 TXT，不覆盖已有文件。--timestamps 为 TXT 和 Markdown 添加句级时间。";
@@ -149,26 +151,35 @@ fn inputs(o: &Options) -> Result<Vec<PathBuf>> {
 
 fn recognize(
     models: &Models,
-    path: &Path,
+    path: Option<&Path>,
     capture: bool,
 ) -> Result<(Vec<Word>, u64, Vec<Vec<tinyasr::Emission>>)> {
     let mut t = Transcription::new(models, "zh-Hans", 4)?;
     if capture {
         t.enable_trace();
     }
-    let mut child = Command::new("ffmpeg")
+    let mut decoder = Command::new("ffmpeg");
+    decoder
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-protocol_whitelist",
-            "file,pipe",
+        .args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist"]);
+    if let Some(path) = path {
+        decoder.args(["file,pipe", "-i"]).arg(path.canonicalize()?);
+    } else {
+        // 服务只从可定位的标准输入解码，禁止播放列表和外部文件引用。
+        decoder.args([
+            "fd",
+            "-max_alloc",
+            "67108864",
+            "-format_whitelist",
+            "wav,mp3,mov,matroska,webm,ogg,flac,aac,aiff,asf,avi",
+            "-threads",
+            "1",
             "-i",
-        ])
-        .arg(path.canonicalize()?)
+            "fd:",
+        ]);
+    }
+    let mut child = decoder
         .args([
             "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
         ])
@@ -194,6 +205,12 @@ fn recognize(
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
         count += samples.len() as u64;
+        if path.is_none() && count > 600 * 16000 {
+            drop(pipe);
+            let _ = child.kill();
+            child.wait()?;
+            return Err("媒体超过十分钟".into());
+        }
         t.push(&samples);
         words.extend(t.by_ref().flatten());
     }
@@ -240,8 +257,11 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
         outputs.push(("report", path));
     }
     eprintln!("正在识别 {}", input.display());
-    let (words, duration, trace) =
-        recognize(models, input, o.correction_enabled() && o.kb.is_none())?;
+    let (words, duration, trace) = recognize(
+        models,
+        Some(input),
+        o.correction_enabled() && o.kb.is_none(),
+    )?;
     let mut doc = render::Document::new(words, duration)?;
     let report = o.correction_enabled().then(|| doc.correct(o, &trace));
 
@@ -280,17 +300,8 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
-    let args = env::args().skip(1);
-    if matches!(env::args().nth(1).as_deref(), Some("-h" | "--help")) {
-        println!("{HELP}");
-        return Ok(());
-    }
-    let o = parse(args)?;
-    let files = inputs(&o)?;
-    let dir = o
-        .models
-        .clone()
+fn load_models(models: Option<PathBuf>) -> Result<Models> {
+    let dir = models
         .or_else(|| env::var_os("TINYASR_MODEL_DIR").map(PathBuf::from))
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join("tinyasr/models")))
         .ok_or("请指定 --model-dir")?;
@@ -303,6 +314,24 @@ fn run() -> Result<()> {
         eprintln!("缺少 tinypar.tpar，已关闭自动分段")
     }
     models.set_threads(5);
+    Ok(models)
+}
+
+fn run() -> Result<()> {
+    match env::args().nth(1).as_deref() {
+        Some("listen" | "serve" | "mcp") => return service::launch(),
+        Some("--internal-pcm") => return service::live(),
+        Some("--internal-media") => return service::media(),
+        _ => {}
+    }
+    let args = env::args().skip(1);
+    if matches!(env::args().nth(1).as_deref(), Some("-h" | "--help")) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let o = parse(args)?;
+    let files = inputs(&o)?;
+    let models = load_models(o.models.clone())?;
     let mut failed = 0;
     for file in files {
         if let Err(e) = process(&o, &models, &file) {
