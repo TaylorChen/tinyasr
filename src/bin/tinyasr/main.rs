@@ -10,11 +10,14 @@ use tinyasr::{Models, Transcription, Word};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="用法：tinyasr [--format txt|md|srt|vtt|json|all] [--timestamps] [--model-dir 目录] 输入 [输出文件]
       tinyasr --batch 目录 [--format all] [--output-dir 目录]
+可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。仅 --weknora 联网检索命中词。
 默认在原目录生成同名 TXT，不覆盖已有文件。--timestamps 为 TXT 和 Markdown 添加句级时间。";
 const FORMATS: [&str; 5] = ["txt", "md", "srt", "vtt", "json"];
 
 #[derive(Default)]
 struct Options {
+    kb: Option<PathBuf>,
+    weknora: Option<String>,
     batch: bool,
     timestamps: bool,
     format: String,
@@ -34,6 +37,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
             "--format" => o.format = args.next().ok_or("缺少格式")?.to_lowercase(),
             "--model-dir" => o.models = Some(args.next().ok_or("缺少模型目录")?.into()),
             "--output-dir" => o.dir = Some(args.next().ok_or("缺少输出目录")?.into()),
+            "--kb" => o.kb = Some(args.next().ok_or("缺少词表")?.into()),
+            "--weknora" => o.weknora = Some(args.next().ok_or("缺少知识库 ID")?),
             "--batch" => o.batch = true,
             "--timestamps" => o.timestamps = true,
             "--" => {
@@ -60,6 +65,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
         || (o.paths.len() == 2 && (o.batch || o.dir.is_some() || o.format == "all"))
     {
         return Err(HELP.into());
+    }
+    if o.weknora.is_some() && o.kb.is_none() {
+        return Err("--weknora 需指定 --kb".into());
     }
     Ok(o)
 }
@@ -110,6 +118,7 @@ fn inputs(o: &Options) -> Result<Vec<PathBuf>> {
 fn recognize(models: &Models, path: &Path) -> Result<(Vec<Word>, u64)> {
     let mut t = Transcription::new(models, "zh-Hans", 4)?;
     let mut child = Command::new("ffmpeg")
+        .env_remove("WEKNORA_API_KEY")
         .args([
             "-nostdin",
             "-v",
@@ -179,12 +188,27 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
         }
         outputs.push((fmt, path));
     }
+    if o.kb.is_some() {
+        let path = outputs[0].1.with_extension("corrections.json");
+        if path.try_exists()? || path == outputs[0].1 {
+            return Err(format!("报告路径冲突 {}", path.display()).into());
+        }
+        outputs.push(("report", path));
+    }
     eprintln!("正在识别 {}", input.display());
     let (words, duration) = recognize(models, input)?;
-    let doc = render::Document::new(words, duration)?;
+    let mut doc = render::Document::new(words, duration)?;
+    let report =
+        o.kb.as_ref()
+            .map(|kb| doc.correct(kb, o.weknora.as_deref()));
+
     let mut created = Vec::new();
     for (fmt, path) in &outputs {
-        let content = doc.render(fmt, o.timestamps);
+        let content = if *fmt == "report" {
+            report.clone().unwrap()
+        } else {
+            doc.render(fmt, o.timestamps)
+        };
         let result = fs::File::create_new(path).and_then(|mut f| {
             created.push(path);
             f.write_all(content.as_bytes())

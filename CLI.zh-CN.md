@@ -15,35 +15,35 @@ cargo build --offline --release --bin tinyasr
 
 ## 安装与回退
 
-以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。只替换指向原脚本的链接，遇到其他已有文件会停止。
+以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。只替换指向上一版程序的链接，遇到其他已有文件会停止。
 
 ```sh
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v1"
+  dest="$HOME/tinyasr/cli-v2"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/asr.sh"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v1/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
 )
 ```
 
-已安装时可用 `cmp target/release/tinyasr "$(command -v tinyasr)"` 核对。保留原脚本及其模型和旧程序。要恢复原先的两个入口，执行下列命令。首次安装且没有原脚本时，仅移除本次新建的两个链接即可。
+已安装时可用 `cmp target/release/tinyasr "$(command -v tinyasr)"` 核对。保留上一版程序及模型。要恢复原先的两个入口，执行下列命令。首次安装且没有上一版程序时，仅移除本次新建的两个链接即可。
 
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/asr.sh"
+  test -x "$HOME/tinyasr/cli-v1/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v1/tinyasr"
-    ln -sfn "$HOME/tinyasr/asr.sh" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v2/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v1/tinyasr" "$p"
   done
 )
 ```

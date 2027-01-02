@@ -1,3 +1,4 @@
+mod correction;
 use std::fmt::Write;
 use tinyasr::Word;
 
@@ -48,6 +49,9 @@ fn sentence_end(w: &Token) -> bool {
     w.text
         .trim_end_matches(['”', '’', '」', '』', '）', '"'])
         .ends_with(['。', '？', '！', '!', '?', '.', '…'])
+}
+fn same_sentence(a: &Token, b: &Token) -> bool {
+    !sentence_end(a) && !b.before.contains('\n') && b.start - a.end < 1000
 }
 fn width(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
@@ -107,8 +111,7 @@ impl Document {
     }
 
     fn sentences(&self) -> impl Iterator<Item = &[Token]> {
-        self.words
-            .chunk_by(|a, b| !sentence_end(a) && !b.before.contains('\n') && b.start - a.end < 1000)
+        self.words.chunk_by(same_sentence)
     }
     fn subtitles(&self, vtt: bool) -> String {
         let mut out = if vtt {
