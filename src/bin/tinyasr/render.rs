@@ -154,6 +154,9 @@ impl Document {
         }
         out
     }
+    pub fn text(&self) -> String {
+        join(&self.words)
+    }
     fn json(&self) -> String {
         let mut out = format!(
             "{{\"duration_ms\":{},\"text\":{},\"sentences\":[",

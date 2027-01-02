@@ -8,6 +8,20 @@ beam = 4
 max_connections = 32
 max_inference = 2
 
+# 以下三个分区可省略。旧配置沿用原有行为。
+[file]
+max_file_bytes = 4_294_967_296
+max_audio_seconds = 14_400
+
+[listen]
+max_audio_seconds = 600
+
+[mcp]
+max_file_bytes = 25_000_000
+max_audio_seconds = 600
+max_batch_files = 4
+processing_timeout_seconds = 120
+
 # 示例支持两小时音频。按实际码率与本机资源调整文件上限。
 [http]
 max_file_bytes = 250_000_000   # 文件字节上限，另加表单预算

@@ -200,6 +200,24 @@ def limits(root, speech):
         print("推理超时与名额复用通过")
 
 
+def fragmented(root, speech):
+    body = (b'--p\r\nContent-Disposition: form-data; name="file"\r\n\r\n'+speech.read_bytes()+
+            b'\r\n--p\r\nContent-Disposition: form-data; name="model"\r\n\r\ntinyasr-zh\r\n--p--\r\n')
+    with serve(root, max_inference=1) as port:
+        for trailer, expected in [(b"", 200), (b"junk", 400)]:
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as sock:
+                sock.sendall((f"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost:{port}\r\n"
+                              f"Content-Type: multipart/form-data; boundary=p\r\n"
+                              f"Content-Length: {len(body)+len(trailer)}\r\n\r\n").encode())
+                sock.sendall(body[:-2])
+                time.sleep(.1)
+                sock.sendall(b"\r")
+                time.sleep(.1)
+                sock.sendall(b"\n"+trailer)
+                assert int(sock.recv(512).split()[1]) == expected
+        print("分帧结束符与尾随内容校验通过")
+
+
 def long_audio(root, speech):
     wav = root/"long.wav"
     sp.run([FFMPEG,"-v","error","-i",speech,"-af","adelay=801000:all=1","-ar","16000","-ac","1",wav],check=True)
@@ -221,4 +239,5 @@ if __name__ == "__main__":
         sp.run(["say", "-v", "Tingting", "-o", speech, "欢迎大家学习语音转写，语音转写很有趣。"], check=True)
         invalid(root)
         limits(root, speech)
+        fragmented(root, speech)
         long_audio(root, speech)

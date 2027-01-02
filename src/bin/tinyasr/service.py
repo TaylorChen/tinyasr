@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 BIN = sys.argv[1]
-LIMIT = 25_000_000
+LISTEN, SECONDS, LIMIT, BATCH, TIMEOUT = map(int, sys.argv[2].split(","))
 
 
 def encode(value):
@@ -55,7 +55,7 @@ def child(command, **kwargs):
 def media(data, fmt, rules=None):
     require(0 < len(data) <= LIMIT)
     with tempfile.TemporaryDirectory() as tmp:
-        cmd = [BIN, "--internal-media", fmt]
+        cmd = [BIN, "--internal-media", fmt, str(SECONDS)]
         if rules is not None:
             require(isinstance(rules, str) and 0 < len(rules) <= 4096)
             glossary = Path(tmp) / "terms.tsv"
@@ -66,7 +66,7 @@ def media(data, fmt, rules=None):
             source.write(data)
             source.seek(0)
             with child(cmd, stdin=source, stderr=subprocess.DEVNULL) as proc:
-                out, _ = proc.communicate(timeout=90)
+                out, _ = proc.communicate(timeout=TIMEOUT)
                 require(proc.returncode == 0)
     if fmt in ("srt", "vtt"):
         return out.decode()
@@ -84,7 +84,8 @@ class Live:
 
     def push(self, data):
         self.size += len(data)
-        require(self.size <= 600 * 32000)
+        if self.size > LISTEN * 32000:
+            raise ValueError(f"音频超过 listen.max_audio_seconds ({LISTEN} 秒)")
         self.buf.extend(data)
         while len(self.buf) >= 3200:
             self.proc.stdin.write(self.buf[:3200])
@@ -105,8 +106,8 @@ class Live:
 
 
 @contextlib.contextmanager
-def live(fmt="json"):
-    with child([BIN, "--internal-pcm", fmt], stdin=subprocess.PIPE) as proc:
+def live(fmt="json", delta=False):
+    with child([BIN, "--internal-pcm", fmt, "delta" if delta else "snapshot"], stdin=subprocess.PIPE) as proc:
         yield Live(proc)
 
 
@@ -144,7 +145,7 @@ def audio(device):
 
 
 def listen(args):
-    with live(args.format) as stream:
+    with live(args.format, args.delta or args.format != "json") as stream:
         with audio(args.input) as source:
             collect(args, stream, source)
         data = stream.finish()
@@ -154,6 +155,7 @@ def listen(args):
 
 
 def collect(args, stream, source):
+    preview = []
     while True:
         try:
             if not select.select([source], [], [], 30)[0]:
@@ -167,7 +169,10 @@ def collect(args, stream, source):
             if args.format == "json":
                 print(encode(event).decode(), flush=True)
             else:
-                print(f'[{event["end_ms"]} ms] {event["text"]}', file=sys.stderr, flush=True)
+                del preview[event["keep"]:]
+                preview.extend(event["append"])
+                tail = "".join(preview[-80:]).replace("\n", " ")
+                print(f'[{event["end_ms"]} ms] {tail}', file=sys.stderr, flush=True)
 
 
 def read_media(root, path):
@@ -192,14 +197,14 @@ def read_media(root, path):
 
 
 def tool(name, description, **properties):
-    return dict(name=name, description=description, inputSchema=dict(
+    return dict(name=name, description=description + f"。每文件 ≤ {LIMIT} 字节、{SECONDS} 秒，每次调用 ≤ {TIMEOUT} 秒，批量最多 {BATCH} 个", inputSchema=dict(
         type="object", properties=properties, required=list(properties), additionalProperties=False))
 
 
 PATH = dict(type="string", description="输入根目录内的相对媒体路径")
 TOOLS = [
     tool("transcribe", "转写中文音视频，返回词句时间轴", path=PATH),
-    tool("batch", "按顺序转写一至四个文件", paths=dict(type="array", items=PATH, minItems=1, maxItems=4)),
+    tool("batch", "按顺序转写指定数量以内的文件", paths=dict(type="array", items=PATH, minItems=1, maxItems=BATCH)),
     tool("subtitles", "生成字幕文本", path=PATH, format=dict(type="string", enum=["srt", "vtt"])),
     tool("confidence", "分析低置信度片段", path=PATH),
     tool("correct", "使用本地词表纠错并返回原文和记录", path=PATH,
@@ -213,20 +218,20 @@ def call(root, params):
     spec = next((t for t in TOOLS if t["name"] == name), None)
     require(spec and isinstance(args, dict) and set(args) == set(spec["inputSchema"]["required"]))
     paths = args["paths"] if name == "batch" else [args["path"]]
-    require(isinstance(paths, list) and 1 <= len(paths) <= 4)
+    require(isinstance(paths, list) and 1 <= len(paths) <= BATCH)
     if name == "subtitles":
         require(args["format"] in ("srt", "vtt"))
     if name == "correct":
         require(isinstance(args["rules"], str))
     fmt = args.get("format", "confidence" if name == "confidence" else "json")
     try:
-        with deadline(120):
+        with deadline(TIMEOUT):
             values = [media(read_media(root, p), fmt, args.get("rules")) for p in paths]
             value = values if name == "batch" else values[0]
             text = value if isinstance(value, str) else encode(value).decode()
         return dict(content=[dict(type="text", text=text)], isError=False)
     except (ValueError, OSError, subprocess.TimeoutExpired):
-        return dict(content=[dict(type="text", text="请检查媒体路径、格式、时长、词表或超时限制")], isError=True)
+        return dict(content=[dict(type="text", text=f"请检查媒体路径、格式、词表或限额（{LIMIT} 字节、{SECONDS} 秒、调用超时 {TIMEOUT} 秒）")], isError=True)
 
 
 def mcp(root):
@@ -283,11 +288,16 @@ def main():
     mic = sub.add_parser("listen", description="默认请求麦克风，Ctrl+C 排空。")
     mic.add_argument("--input", default="default", help="default、设备编号或 stdin（16 kHz 单声道 s16le）")
     mic.add_argument("--format", choices=["txt", "json", "srt", "vtt"], default="txt")
+    mic.add_argument("--delta", action="store_true", help="以带序号的 JSON 补丁替换预览尾部")
     rpc = sub.add_parser("mcp", description="本地 stdio MCP 服务")
     rpc.add_argument("--root", required=True, type=Path, help="仅允许读取此目录内的媒体")
     for p in (mic, rpc):
+        p.allow_abbrev = False
+        p.add_argument("--config", type=Path, help="统一 TOML 限额文件")
         p.add_argument("--model-dir", type=Path)
-    args = parser.parse_args(sys.argv[2:])
+    args = parser.parse_args(sys.argv[3:])
+    if args.mode == "listen" and args.delta and args.format != "json":
+        parser.error("--delta 需要 --format json")
     if os.name != "posix":
         parser.error("新入口需要 POSIX 系统")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

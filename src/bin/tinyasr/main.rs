@@ -1,3 +1,6 @@
+#[path = "server/config.rs"]
+mod config;
+mod limits;
 mod render;
 #[cfg(all(feature = "server", unix))]
 mod server;
@@ -13,7 +16,7 @@ use tinyasr::{Models, Transcription, Word};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP:&str="用法：tinyasr [--format txt|md|srt|vtt|json|all] [--timestamps] [--model-dir 目录] 输入 [输出文件]
       tinyasr --batch 目录 [--format all] [--output-dir 目录]
-      tinyasr listen|serve|mcp --help （实时转写、本地 HTTP 或 MCP 服务）
+      tinyasr benchmark 清单.jsonl [--kb 词表.tsv]，各入口可用 --config 文件指定 TOML 限额。\n      tinyasr listen|serve|mcp --help （实时转写、本地 HTTP 或 MCP 服务）
 可选 --kb 词表.tsv [--weknora 知识库ID]，另存纠错报告。单用 --weknora ID 或 --kb-config 配置.json 可直接检索。默认离线。
 可选 --confidence [--confidence-threshold 0.7] [--max-queries N（纯本地默认 128，其他默认 8）]，将原始概率与检索明细写入 corrections.json。
 默认在原目录生成同名 TXT，不覆盖已有文件。--timestamps 为 TXT 和 Markdown 添加句级时间。";
@@ -21,6 +24,8 @@ const FORMATS: [&str; 5] = ["txt", "md", "srt", "vtt", "json"];
 
 #[derive(Default)]
 struct Options {
+    settings: Option<PathBuf>,
+    limits: limits::Limits,
     threshold: Option<f64>,
     confidence: bool,
     budget: Option<usize>,
@@ -49,6 +54,12 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options> {
     let mut args = args.peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
+            _ if a.starts_with("--config=") && o.settings.is_none() && a.len() > 9 => {
+                o.settings = Some(a[9..].into())
+            }
+            "--config" if o.settings.is_none() => {
+                o.settings = Some(args.next().ok_or("缺少配置文件")?.into())
+            }
             "--confidence" => o.confidence = true,
             "--confidence-threshold" => {
                 let value = args.next().ok_or("缺少阈值")?.parse::<f64>()?;
@@ -185,6 +196,7 @@ fn recognize(
     models: &Models,
     path: Option<&Path>,
     capture: bool,
+    seconds: u64,
 ) -> Result<(Vec<Word>, u64, Vec<Vec<tinyasr::Emission>>)> {
     let mut t = Transcription::new(models, "zh-Hans", 4)?;
     if capture {
@@ -212,11 +224,11 @@ fn recognize(
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
         count += samples.len() as u64;
-        if path.is_none() && count > 600 * 16000 {
+        if count > seconds * 16000 {
             drop(pipe);
             let _ = child.kill();
             child.wait()?;
-            return Err("媒体超过十分钟".into());
+            return Err(format!("媒体超过 {seconds} 秒").into());
         }
         t.push(&samples);
         words.extend(t.by_ref().flatten());
@@ -236,6 +248,9 @@ fn recognize(
 fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
     if !input.is_file() {
         return Err("输入文件不存在".into());
+    }
+    if input.metadata()?.len() > o.limits.file_bytes {
+        return Err("超过 file.max_file_bytes".into());
     }
     let mut outputs = Vec::new();
     for fmt in FORMATS {
@@ -268,6 +283,7 @@ fn process(o: &Options, models: &Models, input: &Path) -> Result<()> {
         models,
         Some(input),
         o.correction_enabled() && o.kb.is_none(),
+        o.limits.file_seconds,
     )?;
     let mut doc = render::Document::new(words, duration)?;
     let report = o.correction_enabled().then(|| doc.correct(o, &trace));
@@ -334,6 +350,14 @@ fn run() -> Result<()> {
         Some("serve") => return server::run(),
         #[cfg(not(all(feature = "server", unix)))]
         Some("serve") => return Err("serve 需要 POSIX 和 --features server".into()),
+        Some("benchmark") => {
+            let status = Command::new("python3")
+                .args(["-I", "-X", "utf8", "-c", include_str!("benchmark.py")])
+                .arg(env::current_exe()?)
+                .args(env::args_os().skip(2))
+                .status()?;
+            std::process::exit(status.code().unwrap_or(1))
+        }
         Some("listen" | "mcp") => return service::launch(),
         Some("--internal-pcm") => return service::live(),
         Some("--internal-media") => return service::media(),
@@ -344,7 +368,8 @@ fn run() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let o = parse(args)?;
+    let mut o = parse(args)?;
+    o.limits = limits::load(o.settings.as_deref())?;
     let files = inputs(&o)?;
     let models = load_models(o.models.clone())?;
     let mut failed = 0;

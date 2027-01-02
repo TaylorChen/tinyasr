@@ -1,4 +1,4 @@
-mod config;
+use super::config;
 use super::{Models, Transcription, decoder, models_at, render::Document, service::Live};
 use axum::{
     Router,
@@ -200,7 +200,8 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
             Code::OK,
             r#"{"object":"list","data":[{"id":"tinyasr-zh","object":"model","created":0,"owned_by":"local"}]}"#,
         ),
-        (&Method::GET, "/v1/audio/stream") => {
+        (&Method::GET, "/v1/audio/stream" | "/v1/audio/stream?mode=delta") => {
+            let delta = req.uri().query().is_some();
             if h.get_all(SEC_WEBSOCKET_KEY).iter().count() != 1
                 || !h
                     .get(SEC_WEBSOCKET_KEY)
@@ -219,7 +220,7 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
                 .max_message_size(cfg.ws_message)
                 .on_upgrade(move |socket| async move {
                     let _connection = connection;
-                    stream(socket, app, permit).await
+                    stream(socket, app, permit, delta).await
                 })
         }
         (&Method::POST, "/v1/audio/transcriptions") => {
@@ -254,106 +255,143 @@ async fn handle(State(app): State<Arc<App>>, req: Request) -> Response {
 }
 
 struct Form {
-    file: Bytes,
+    file: std::fs::File,
     format: String,
     word: bool,
     segment: bool,
 }
 
-async fn upload(req: Request, n: usize, cfg: &Config, permit: Slot) -> Option<Form> {
-    let (parts, mut body) = req.into_parts();
-    let mut bytes = Vec::with_capacity(n);
-    use axum::body::HttpBody;
-    while let Some(frame) = timeout(
-        cfg.http_idle,
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)),
-    )
-    .await
-    .ok()?
-    {
-        let data = frame.ok()?.into_data().ok()?;
-        if bytes.len() + data.len() > n {
-            return None;
-        }
-        bytes.extend_from_slice(&data);
+// 有界通道让 Multipart 每次只得到一块，避免解析器一次轮询读尽已就绪的数据。
+struct Frames(mpsc::Receiver<Bytes>);
+impl hyper::body::Body for Frames {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|data| data.map(|b| Ok(hyper::body::Frame::data(b))))
     }
-    if bytes.len() != n {
-        return None;
-    }
-    // 扫描大表单时让出异步线程，保持健康检查和其他会话的计时。
-    let runtime = tokio::runtime::Handle::current();
-    let bytes = Bytes::from(bytes);
-    let req = Request::from_parts(parts, Body::from(bytes.clone()));
-    let limit = cfg.form;
-    spawn_blocking(move || {
-        let _permit = permit;
-        runtime.block_on(parse_form(req, &bytes, limit))
-    })
-    .await
-    .ok()?
 }
 
-async fn parse_form(req: Request, bytes: &[u8], limit: config::FormLimits) -> Option<Form> {
+async fn upload(req: Request, n: usize, cfg: &Config, permit: Slot) -> Option<Form> {
+    let (parts, mut body) = req.into_parts();
+    let (tx, rx) = mpsc::channel(1);
+    let req = Request::from_parts(parts, Body::new(Frames(rx)));
+    let limit = cfg.form;
     let boundary = req
         .headers()
-        .get(CONTENT_TYPE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .skip(1)
-        .filter_map(|s| s.trim().split_once('='))
-        .find(|(k, _)| k.eq_ignore_ascii_case("boundary"))?
-        .1
-        .trim_matches('"');
-    if !(1..=70).contains(&boundary.len())
-        || !boundary
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.split(';')
+                .skip(1)
+                .filter_map(|s| s.trim().split_once('='))
+                .find(|(k, _)| k.eq_ignore_ascii_case("boundary"))
+        })
+        .map(|(_, v)| v.trim_matches('"'))
+        .unwrap_or("");
+    let valid = (1..=70).contains(&boundary.len())
+        && boundary
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,./:=?-".contains(&b))
-    {
-        return None;
-    }
-    // Multipart 会归一化空白并忽略尾部数据，先按原始字节检查各部分的边界与头长度。
-    let marker = format!("--{boundary}");
-    let start = format!("{marker}\r\n");
-    let end = format!("{marker}--");
-    let mut lines = bytes.split_inclusive(|&b| b == b'\n').peekable();
-    let mut parts_left: usize = 0;
-    let mut closed = false;
-    while let Some(line) = lines.next() {
-        if line == start.as_bytes() {
-            parts_left += 1;
-            if parts_left > limit.parts {
-                return None;
+            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,./:=?-".contains(&b));
+    let start = format!("--{boundary}\r\n");
+    let end = format!("--{boundary}--");
+    let feed = async move {
+        use axum::body::HttpBody;
+        let mut left = n;
+        let mut count = 0;
+        let mut header = None;
+        let mut closed = false;
+        let mut line = Vec::new();
+        while let Some(frame) = timeout(
+            cfg.http_idle,
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)),
+        )
+        .await
+        .ok()?
+        {
+            let mut bytes = frame.ok()?.into_data().ok()?;
+            left = left.checked_sub(bytes.len())?;
+            if !valid {
+                continue;
             }
-            let mut len = 0;
-            loop {
-                let header = lines.next()?;
-                if header == b"\r\n" {
-                    break;
+            // 只保留可能是边界的行首。头部按原始字节计数，拒绝尾随内容。
+            for piece in bytes.split_inclusive(|&b| b == b'\n') {
+                if closed {
+                    return None;
                 }
-                len += header.len();
-                if len > limit.part_header_bytes + 2 || !header.ends_with(b"\r\n") {
+                let cap = if header.is_some() {
+                    limit.part_header_bytes + 4
+                } else {
+                    end.len() + 3
+                };
+                line.extend_from_slice(&piece[..piece.len().min(cap - line.len())]);
+                if header.is_some() && line.len() == cap {
+                    return None;
+                }
+                if !piece.ends_with(b"\n") {
+                    continue;
+                }
+                if let Some(size) = header {
+                    if line == b"\r\n" {
+                        header = None
+                    } else {
+                        let total = size + line.len();
+                        if !line.ends_with(b"\r\n") || total > limit.part_header_bytes + 2 {
+                            return None;
+                        }
+                        header = Some(total);
+                    }
+                } else if line == start.as_bytes() {
+                    count += 1;
+                    if count > limit.parts {
+                        return None;
+                    }
+                    header = Some(0usize);
+                } else if line.strip_suffix(b"\r\n") == Some(end.as_bytes()) {
+                    closed = true;
+                } else if count == 0 {
+                    return None;
+                }
+                line.clear();
+            }
+            while !bytes.is_empty() {
+                let part = bytes.split_to(bytes.len().min(65536));
+                // 解析器读到末尾的 -- 就会退出。最后的 CRLF 可能分两帧到达，
+                // 仍由上面的原始行检查验证，任何尾随内容都会被拒绝。
+                if tx.send(part).await.is_err()
+                    && !closed
+                    && !line.strip_suffix(b"\r").is_some_and(|s| s == end.as_bytes())
+                {
                     return None;
                 }
             }
-        } else if line.strip_suffix(b"\r\n").unwrap_or(line) == end.as_bytes() {
-            if lines.peek().is_some() {
-                return None;
-            }
-            closed = true;
-        } else if parts_left == 0 {
-            return None;
         }
-    }
-    if !closed {
-        return None;
-    }
+        (valid && left == 0 && (closed || line == end.as_bytes())).then_some(count)
+    };
+    let (count, result) = tokio::join!(feed, parse_form(req, limit, permit));
+    let (form, parsed) = result?;
+    (count? == parsed).then_some(form)
+}
+
+async fn parse_form(
+    req: Request,
+    limit: config::FormLimits,
+    permit: Slot,
+) -> Option<(Form, usize)> {
+    let mut parsed = 0;
     let mut multi = Multipart::from_request(req, &()).await.ok()?;
     let mut fields = std::collections::HashMap::new();
     let (mut word, mut segment) = (false, false);
     let mut file = None;
-    while let Some(field) = multi.next_field().await.ok()? {
-        parts_left = parts_left.checked_sub(1)?;
+    while let Some(mut field) = multi.next_field().await.ok()? {
+        parsed += 1;
+        if parsed > limit.parts {
+            return None;
+        }
         let headers = field.headers();
         if headers
             .keys()
@@ -367,11 +405,42 @@ async fn parse_form(req: Request, bytes: &[u8], limit: config::FormLimits) -> Op
             return None;
         }
         let key = field.name()?.to_owned();
-        let data = field.bytes().await.ok()?;
-        match key.as_str() {
-            "file" if file.is_none() && (1..=limit.file_bytes).contains(&data.len()) => {
-                file = Some(data)
+        if key == "file" && file.is_none() {
+            let (tx, mut rx) = mpsc::channel::<Bytes>(1);
+            let guard = permit.clone();
+            let writer = spawn_blocking(move || {
+                let _permit = guard;
+                let mut file = tempfile::tempfile()?;
+                while let Some(data) = rx.blocking_recv() {
+                    file.write_all(&data)?;
+                }
+                file.rewind()?;
+                std::io::Result::Ok(file)
+            });
+            let mut size = 0;
+            while let Some(data) = field.chunk().await.ok()? {
+                size += data.len();
+                if size > limit.file_bytes {
+                    return None;
+                }
+                tx.send(data).await.ok()?;
             }
+            drop(tx);
+            if size == 0 {
+                return None;
+            }
+            file = Some(writer.await.ok()?.ok()?);
+            continue;
+        }
+        let mut value = Vec::new();
+        while let Some(data) = field.chunk().await.ok()? {
+            if value.len() + data.len() > limit.field_bytes {
+                return None;
+            }
+            value.extend_from_slice(&data);
+        }
+        let data = Bytes::from(value);
+        match key.as_str() {
             "timestamp_granularities[]" if data == "word" && !word => word = true,
             "timestamp_granularities[]" if data == "segment" && !segment => segment = true,
             "model" | "language" | "stream" | "response_format"
@@ -387,9 +456,7 @@ async fn parse_form(req: Request, bytes: &[u8], limit: config::FormLimits) -> Op
             _ => return None,
         }
     }
-    if parts_left != 0 {
-        return None;
-    }
+
     let format = fields
         .remove("response_format")
         .unwrap_or_else(|| "json".into());
@@ -404,12 +471,15 @@ async fn parse_form(req: Request, bytes: &[u8], limit: config::FormLimits) -> Op
     {
         return None;
     }
-    Some(Form {
-        file: file?,
-        format,
-        word,
-        segment,
-    })
+    Some((
+        Form {
+            file: file?,
+            format,
+            word,
+            segment,
+        },
+        parsed,
+    ))
 }
 
 async fn transcribe(form: Form, app: Arc<App>, permit: Slot) -> Option<Response> {
@@ -419,20 +489,9 @@ async fn transcribe(form: Form, app: Arc<App>, permit: Slot) -> Option<Response>
         word,
         segment,
     } = form;
-    let guard = permit.clone();
-    let input = spawn_blocking(move || {
-        let _guard = guard;
-        let mut f = tempfile::tempfile()?;
-        f.write_all(&file)?;
-        f.rewind()?;
-        std::io::Result::Ok(f)
-    })
-    .await
-    .ok()?
-    .ok()?;
     let mut child = tokio::process::Command::from(decoder(None, &app.config.ffmpeg).ok()?)
         .env_clear()
-        .stdin(input)
+        .stdin(file)
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -512,7 +571,7 @@ async fn transcribe(form: Form, app: Arc<App>, permit: Slot) -> Option<Response>
 
 // 每个会话由一个阻塞任务独占，单次只提交一帧，写回完成后再读取。
 type Job = (Bytes, oneshot::Sender<Vec<String>>);
-async fn stream(mut socket: WebSocket, app: Arc<App>, permit: Slot) {
+async fn stream(mut socket: WebSocket, app: Arc<App>, permit: Slot, delta: bool) {
     let cfg = &app.config;
     let models = app.models.clone();
     let beam = cfg.beam;
@@ -522,6 +581,7 @@ async fn stream(mut socket: WebSocket, app: Arc<App>, permit: Slot) {
         let Ok(mut live) = Live::new(&models, beam) else {
             return;
         };
+        live.delta = delta;
         let mut buf = Vec::new();
         while let Some((data, reply)) = rx.blocking_recv() {
             let mut events = vec![];

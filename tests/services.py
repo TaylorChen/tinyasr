@@ -190,8 +190,8 @@ def http_api(root, pcm):
                 try:
                     c.request("GET" if body is None else "POST", path, body, headers)
                 except BrokenPipeError:
-                    # 满载时服务端在读取大文件前即返回，仍须读到并校验 503。
-                    if status != 503:
+                    # 表单头无效或满载时可以提前断开写端，仍须读到并校验响应码。
+                    if status not in (400, 503):
                         raise
                 response = c.getresponse()
                 out = response.read().decode()

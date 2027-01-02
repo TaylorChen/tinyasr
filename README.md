@@ -9,17 +9,23 @@
 | 字幕 | `--format srt` 或 `--format vtt`，按词时间切分，每条最多两行，优先在标点处换行。 |
 | 多格式与批量 | `--format all` 每个文件只识别一次，生成 TXT、Markdown、SRT、WebVTT 和 JSON。`--batch 目录` 顺序处理第一层常用音视频，失败后继续，最终返回非零。 |
 
+## 离线评测
+
+用 UTF-8 JSONL 清单把音频与标准稿配对。每行形如 `{"audio":"课程.mp4","reference":"标准稿.txt"}`，路径相对清单。运行 `tinyasr benchmark 清单.jsonl`，可加 `--kb 本地词表.tsv` 对比纠错前后。缺标准稿时省略 reference，准确率返回 null。只用有来源的标准稿，合成语音以合成前的脚本为准。[评测示例、时间标注和指标口径](CLI.zh-CN.md#离线评测)
+
 ## 实时转写和本地服务
 
 - `tinyasr listen` 请求默认麦克风，Ctrl+C 停止。回放文件可用 `ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format json`。每条预览替换上一条，最终只保留 final。
 - `tinyasr serve --config 文件` 仅监听 IPv4 回环，示例端口为 8080，支持健康检查、模型列表、OpenAI 常用 multipart 转写格式和自定义 WebSocket 实时转写。
 - `tinyasr mcp --root 录音目录` 通过 stdio 提供单文件、批量、字幕、置信度和本地词表纠错五个工具。
 
-在 POSIX 上，`serve` 由 Rust Axum 和 Tokio 提供，启动时加载一次模型，HTTP 与 WebSocket 共用配置指定的识别名额，满载返回 503。服务运行无需 Python。仅 HTTP 文件解码需要支持 fd 的 ffmpeg。另两个入口 `listen` 和 `mcp` 仍使用 Python 3.10+ 标准库，麦克风采集需要 ffmpeg，MCP 解码也需要 fd。默认离线。listen 和 MCP 单段最多十分钟，serve 的 HTTP 和 WebSocket 音频上限分别配置。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
+在 POSIX 上，`serve` 由 Rust Axum 和 Tokio 提供，启动时加载一次模型，HTTP 与 WebSocket 共用配置指定的识别名额，满载返回 503。服务运行无需 Python。仅 HTTP 文件解码需要支持 fd 的 ffmpeg。另两个入口 `listen` 和 `mcp` 仍使用 Python 3.10+ 标准库，麦克风采集需要 ffmpeg，MCP 解码也需要 fd。默认离线。listen 和 MCP 默认每段十分钟。各入口共用 [server.toml 示例](server.example.toml)，通过 `[file]`、`[listen]`、`[mcp]`、`[http]`、`[ws]` 独立限额。旧配置可直接使用。只在可信本机使用。详见[中文手册中的命令、协议边界和合成语音示例](CLI.zh-CN.md#实时转写http-与-mcp)。
+
+HTTP 按块写入匿名临时文件，上传和识别共享并发名额。长时间实时预览可用 `listen --format json --delta` 或 WebSocket 的 `/v1/audio/stream?mode=delta`。按序号保留 keep 个 Unicode 码点，再附加 append。临时文字随时可能回退，结束以 final 为准。默认 JSON 仍返回完整快照。
 
 ### 从 cli-v6 迁移服务
 
-新版只接受 `serve --config 文件` 或帮助。无参数时读实际可执行文件旁的 `server.toml`。删除启动脚本中的 `--port` 和 `--model-dir`，改填文件里的 `port` 和 `model_dir`。使用标准 TOML，HTTP 与 WebSocket 参数分别位于 `[http]` 和 `[ws]` 表，启动时校验全部必填字段。环境变量不能覆盖服务参数。其他命令不变。
+新版只接受 `serve --config 文件` 或帮助。无参数时读实际可执行文件旁的 `server.toml`。删除启动脚本中的 `--port` 和 `--model-dir`，改填文件里的 `port` 和 `model_dir`。使用标准 TOML，HTTP 与 WebSocket 参数分别位于 `[http]` 和 `[ws]` 表，启动时校验全部必填字段。环境变量不能覆盖服务参数。其他命令未找到默认配置时沿用原限额。
 
 先按下文构建。在仓库根目录执行下列命令，假设模型在 `$HOME/tinyasr/models`，ffmpeg 在 `/opt/homebrew/bin/ffmpeg`。其他位置请先编辑配置。只加载可信文件，因为其中指定了解码程序。
 
@@ -127,7 +133,9 @@ cargo test --features server --offline
 python3 tests/weknora.py
 python3 tests/direct.py
 python3 -B tests/confidence.py
+python3 -B tests/benchmark.py
+python3 -B tests/entry_limits.py target/release/tinyasr
 python3 -B tests/serve_config.py target/release/tinyasr
 ```
 
-Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。服务通过可选的 `toml` 依赖读取配置。首次构建服务需联网获取 Cargo 依赖或提前准备缓存，之后可加 `--offline`。默认库与不含服务的 CLI 构建不启用这些可选依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。
+Python 测试使用合成数据，外部服务仅在本机回环地址模拟。直接检索测试使用 macOS 拼音服务和 SQLite FTS5 trigram。参见[适配器](src/bin/tinyasr/render/direct.py)和[时间轴审核逻辑](src/bin/tinyasr/render/correction.rs)。标准构建复用已有的 `toml` 解析器。首次构建服务需联网获取 Cargo 依赖或提前准备缓存，之后可加 `--offline`。网络服务依赖仅由 server 启用，关闭默认特性的核心库仍无外部依赖。更多命令、模型优先级、字幕分行及安装回退见[中文手册](CLI.zh-CN.md)。使用 Rust 库或 C 接口请参阅[上游英文文档](README.en.md)和[集成指南](INTEGRATION.md)。

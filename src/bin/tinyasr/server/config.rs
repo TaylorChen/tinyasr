@@ -1,14 +1,11 @@
-use super::super::Result;
+use super::Result;
 use std::{
-    env,
-    fs::File,
-    io::Read,
     net::Ipv4Addr,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+#[cfg_attr(not(all(feature = "server", unix)), allow(dead_code))]
 pub(super) struct Config {
     pub host: Ipv4Addr,
     pub port: u16,
@@ -34,6 +31,7 @@ pub(super) struct Config {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(all(feature = "server", unix)), allow(dead_code))]
 pub(super) struct FormLimits {
     pub file_bytes: usize,
     pub parts: usize,
@@ -41,7 +39,9 @@ pub(super) struct FormLimits {
     pub field_bytes: usize,
 }
 
+#[cfg(all(feature = "server", unix))]
 pub(super) fn arguments() -> Result<Option<PathBuf>> {
+    use std::env;
     let args: Vec<_> = env::args_os().skip(2).collect();
     let path = match args.as_slice() {
         [] => env::current_exe()?
@@ -73,16 +73,10 @@ pub(super) fn arguments() -> Result<Option<PathBuf>> {
 }
 
 impl Config {
+    #[cfg(all(feature = "server", unix))]
     pub fn load(path: &Path) -> Result<Self> {
-        let mut text = String::new();
-        if !path.metadata()?.is_file() {
-            return Err("需要普通配置文件".into());
-        }
-        let file = File::open(path)?;
-        if file.take(65537).read_to_string(&mut text)? > 65536 {
-            return Err("配置文件超过 64 KiB".into());
-        }
-        let absolute = std::path::absolute(path)?;
+        use std::os::unix::fs::PermissionsExt;
+        let (text, absolute) = super::limits::read(path)?;
         let cfg = Self::parse(&text, absolute.parent().ok_or("缺少配置目录")?)?;
         if !cfg.model_dir.is_dir() {
             return Err("model_dir 需要有效目录".into());
@@ -97,24 +91,12 @@ impl Config {
         Ok(cfg)
     }
 
+    #[cfg(any(test, all(feature = "server", unix)))]
     fn parse(text: &str, base: &Path) -> Result<Self> {
-        let root = text.parse::<toml::Table>().map_err(|e| {
-            let line = e
-                .span()
-                .map(|span| {
-                    text.as_bytes()[..span.start.min(text.len())]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count()
-                        + 1
-                })
-                .unwrap_or(1);
-            format!("TOML 第 {line} 行：{}", e.message())
-        })?;
-        let mut fields = Section {
-            prefix: String::new(),
-            values: root,
-        };
+        let (fields, _) = super::limits::parse(text)?;
+        Self::from_section(fields, base)
+    }
+    pub(super) fn from_section(mut fields: super::limits::Section, base: &Path) -> Result<Self> {
         let mut http = fields.section("http")?;
         let mut ws = fields.section("ws")?;
         let host = match fields.string("host")?.as_str() {
@@ -185,52 +167,6 @@ impl Config {
             ws_processing,
             ws_message,
         })
-    }
-}
-
-// TOML 语法完全交给 toml crate。逐项取出并校验，拒绝各层剩余键。
-struct Section {
-    prefix: String,
-    values: toml::Table,
-}
-impl Section {
-    fn take(&mut self, key: &str) -> Result<toml::Value> {
-        self.values
-            .remove(key)
-            .ok_or_else(|| format!("缺少配置项 {}{key}", self.prefix).into())
-    }
-    fn section(&mut self, key: &'static str) -> Result<Self> {
-        let toml::Value::Table(values) = self.take(key)? else {
-            return Err(format!("{key} 必须为 TOML 表").into());
-        };
-        Ok(Self {
-            prefix: format!("{key}."),
-            values,
-        })
-    }
-    fn string(&mut self, key: &str) -> Result<String> {
-        if let toml::Value::String(v) = self.take(key)? {
-            if !v.trim().is_empty() && !v.chars().any(char::is_control) {
-                return Ok(v);
-            }
-        }
-        Err(format!("{}{key} 必须为非空字符串且不含控制字符", self.prefix).into())
-    }
-    fn number(&mut self, key: &str, min: usize, max: usize) -> Result<usize> {
-        self.take(key)?
-            .as_integer()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|v| (min..=max).contains(v))
-            .ok_or_else(|| format!("{}{key} 必须是 {min} 到 {max} 的整数", self.prefix).into())
-    }
-    fn seconds(&mut self, key: &str, max: usize) -> Result<Duration> {
-        Ok(Duration::from_secs(self.number(key, 1, max)? as u64))
-    }
-    fn finish(self) -> Result<()> {
-        if let Some(k) = self.values.keys().next() {
-            return Err(format!("未知配置项 {}{k}", self.prefix).into());
-        }
-        Ok(())
     }
 }
 

@@ -1,6 +1,6 @@
 # 本地中文音视频转写
 
-使用已有的 Rust/Cargo（支持 edition 2024）、PATH 中的 ffmpeg 和本地模型。CLI 不下载模型。默认库、C ABI 与不带服务的 CLI 无外部 Rust 依赖。POSIX 上使用 `--features server` 启用服务，首次构建需要准备 Cargo 缓存。原库和本地改动沿用 Apache-2.0。
+使用已有的 Rust/Cargo（支持 edition 2024）、PATH 中的 ffmpeg 和本地模型。CLI 不下载模型。标准构建复用已有 toml 解析器，关闭默认特性的核心库无外部 Rust 依赖。POSIX 上使用 `--features server` 启用服务，首次构建需要准备 Cargo 缓存。原库和本地改动沿用 Apache-2.0。
 
 ## 构建与试跑
 
@@ -15,20 +15,24 @@ cargo build --offline --release --features server --bin tinyasr
 
 ## 安装与回退
 
-以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。脚本给新版服务写入独立配置，假设 ffmpeg 位于 `/opt/homebrew/bin/ffmpeg`，模型在 `$HOME/tinyasr/models`。使用前按实际位置核对。只替换指向上一版程序的链接，遇到其他已有文件会停止。
+以下命令适用于 macOS，假设 `$HOME/bin` 已在 PATH。使用独立目录保存二进制，删除工作树也能运行。脚本复制 cli-v7 的配置，旧文件保留。若无旧配置则使用示例，假设 ffmpeg 位于 `/opt/homebrew/bin/ffmpeg`，模型在 `$HOME/tinyasr/models`。使用前按实际位置核对。只替换指向上一版程序的链接，遇到其他已有文件会停止。
 
 ```sh
 (
   set -eu
   mkdir -p "$HOME/bin" "$HOME/tinyasr"
-  dest="$HOME/tinyasr/cli-v7"
+  dest="$HOME/tinyasr/cli-v8"
   mkdir "$dest"
   install -m 755 target/release/tinyasr "$dest/tinyasr"
-  sed "s|^model_dir = 'models'|model_dir = '../models'|" server.example.toml > "$dest/server.toml"
+  if [ -f "$HOME/tinyasr/cli-v7/server.toml" ]; then
+    cp "$HOME/tinyasr/cli-v7/server.toml" "$dest/server.toml"
+  else
+    sed "s|^model_dir = 'models'|model_dir = '../models'|" server.example.toml > "$dest/server.toml"
+  fi
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
     if [ -e "$p" ] || [ -L "$p" ]; then
-      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v6/tinyasr"
+      test "$(readlink "$p")" = "$HOME/tinyasr/cli-v7/tinyasr"
     fi
   done
   for name in tinyasr asr; do ln -sfn "$dest/tinyasr" "$HOME/bin/$name"; done
@@ -40,11 +44,11 @@ cargo build --offline --release --features server --bin tinyasr
 ```sh
 (
   set -eu
-  test -x "$HOME/tinyasr/cli-v6/tinyasr"
+  test -x "$HOME/tinyasr/cli-v7/tinyasr"
   for name in tinyasr asr; do
     p="$HOME/bin/$name"
-    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v7/tinyasr"
-    ln -sfn "$HOME/tinyasr/cli-v6/tinyasr" "$p"
+    test "$(readlink "$p")" = "$HOME/tinyasr/cli-v8/tinyasr"
+    ln -sfn "$HOME/tinyasr/cli-v7/tinyasr" "$p"
   done
 )
 ```
@@ -69,6 +73,34 @@ tinyasr -- -开头的文件.wav
 - `--timestamps` 给 TXT 和 Markdown 每句添加起止时间。JSON 始终包含全文 text、解码时长 duration_ms、词 words 和句 sentences。start_ms、end_ms 是模型时间取整后的毫秒值，限制在音频范围内并裁掉与前词的重叠。中文词级单元通常为单字，逐项拼接 before 和 text 可还原全文。按句末标点、TinyPar 换行或至少一秒的停顿断句，句子取首尾词时间。
 - SRT 和 WebVTT 始终带时间。长句按词边界拆分，每条最多两行，每行目标 18 个全角字符或 3.5 秒，优先在标点处换行，不拆单个长词。字幕时间取对应首尾词，模型时间属于估计值。
 
+## 离线评测
+
+需要 macOS 或 Linux、Python 3.10+、本地模型与 ffmpeg。以下示例在 macOS 空目录用 Tingting 生成带标准稿的样本。报告只写 stdout，进度写 stderr。
+
+```sh
+printf '%s\n' '欢迎大家学习语音转写，语音转写很有趣。' > 标准稿.txt
+say -v Tingting -f 标准稿.txt -o 样本.aiff
+printf '%s\n' '{"audio":"样本.aiff","reference":"标准稿.txt"}' > 清单.jsonl
+tinyasr benchmark 清单.jsonl --threshold 0.7 > 评测.json
+```
+
+每行一个 JSON 对象，audio 和可选 reference 为相对清单的媒体和 UTF-8 稿件路径。允许再给 timestamps，例如 `[[0,20,180],[1,180,350]]`，每项为标准化后从零开始的字符位置、开始和结束毫秒。只用独立标注，缺失时省略相应字段。可传 `--config`、`--model-dir` 和本地 `--kb 词表.tsv`。不调用远端。单条对齐矩阵超过 1600 万格时请先切分。
+
+- 做 NFKC 和 casefold，去掉标点、符号、下划线和空白。CER 以剩余字符计，WER 把连续 ASCII 字母数字作为一词，其余 Unicode 字母和数字逐字符计。纯汉字两者相同。最短编辑距离并列时优先对角、删除、插入。按标准稿总单元数 N 微平均，错误率为 (替换 S + 删除 D + 插入 I) / N。
+- 仅对匹配的单字符词统计起止端点绝对误差，合并后按最近秩取 P50/P95。词概率赋给其各输出字符，按字符对齐判对错。十等宽桶左闭右开，1 归末桶。ECE 为各桶平均置信度与准确率之差绝对值的加权平均。严格低于阈值为低分。low_errors、high_errors 分别计低分找到和高分遗漏的错字。删除没有预测概率，不计入找错精确率、召回率或 ECE。无可评数据返回 null。
+- RTF 为逐条冷启动转写及评分耗时之和除以总音频秒数，peak_rss_bytes 取 wait4 返回的各次子进程峰值最大值，不合计整个进程树。另跑的 TSV 纠错不计入两项性能指标，核对原始文本一致后再统计 corrected_cer、corrected_wer。无标准稿的条目只计性能。
+
+## 各入口限额
+
+共用实际程序旁的 `server.toml`，显式 `--config 文件` 只读取该文件。文件 CLI、listen、MCP 缺默认文件时沿用旧行为，也可单独提供下表分区。若包含服务参数，须给完整服务配置。serve 始终要求文件。旧版服务配置可省略三个新增分区。文件、listen、MCP 仍按原规则查找模型和 ffmpeg，服务根键仅供 serve 使用。
+
+| 可选分区 | 字段和范围 | 缺省 |
+| --- | --- | --- |
+| file | max_file_bytes 1 到 68,719,476,736，max_audio_seconds 1 到 86400 | 不附加限额，示例限制 4 GiB 和 4 小时，批量逐文件检查 |
+| listen | max_audio_seconds 1 到 7200 | 600 秒 |
+| mcp | max_file_bytes 1 到 268,435,456，max_audio_seconds 1 到 7200 | 25,000,000 字节、600 秒 |
+| mcp | max_batch_files 1 到 16，processing_timeout_seconds 1 到 10800 | 4 文件、整次调用 120 秒 |
+
 ## 实时转写、HTTP 与 MCP
 
 三个入口复用当前二进制中的中文模型和渲染器。在 POSIX 上，serve 不调用 Python，listen 和 mcp 需要 Python 3.10+ 标准库。麦克风采集需要 ffmpeg，HTTP 与 MCP 文件解码需要 ffmpeg 支持 [fd 协议](https://ffmpeg.org/ffmpeg-protocols.html#fd)，可用 `ffmpeg -protocols` 确认。listen 和 mcp 支持原有 `--model-dir` 和环境变量，serve 独立读文件。三个命令始终离线。serve 启动时加载一次只读模型，每个文件或实时流单独创建识别状态。时间戳由模型估计，不含 OCR、说话人分离或独立强制对齐。
@@ -77,18 +109,26 @@ tinyasr -- -开头的文件.wav
 
 仅在确认有权采集后执行 `tinyasr listen`。默认请求麦克风，按 Ctrl+C 停止采集并排空。macOS 通过 AVFoundation，Linux 通过 PulseAudio。选择设备用 `--input 编号`。macOS 可用 `ffmpeg -hide_banner -f avfoundation -list_devices true -i ""` 枚举，列完后空输入报错属正常。系统声音需要已配置并路由好的回环输入，本工具不安装驱动、不修改路由。设备权限、编号和采集效果需在目标机确认。
 
-以下命令只回放文件。输入为无文件头的 16 kHz、单声道、小端有符号 16 位 PCM。结束时关闭写端，最后不足 100 ms 的完整样本也会排空。奇数字节、无语音、无输入超过 30 秒或超过 600 秒音频时失败。
+以下命令只回放文件。输入为无文件头的 16 kHz、单声道、小端有符号 16 位 PCM。结束时关闭写端，最后不足 100 ms 的完整样本也会排空。奇数字节、无语音、无输入超过 30 秒或超过 listen 时长上限（默认 600 秒）时失败。
 
 ```sh
 ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format json
 ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format srt > 实时.srt
 ```
 
-默认 txt，也支持 srt、vtt。预览带当前进度毫秒，写入 stderr，stdout 只写一次终稿。json 为逐行事件，`partial` 的 text 是完整预览快照，end_ms 是已输入时长。每次替换前一版，收到唯一 `final` 时用其全文、词句时间轴和 duration_ms 定稿。请勿拼接不同快照。实时 Session 与文件 Transcription 的上下文不同，结果可能有差异。
+默认 txt，也支持 srt、vtt。这三种格式仅把最近 80 个字符及进度毫秒写入 stderr，stdout 只写一次终稿。json 为逐行事件，`partial` 的 text 是完整预览快照，end_ms 是已输入时长。每次替换前一版，收到唯一 `final` 时用其全文、词句时间轴和 duration_ms 定稿。请勿拼接不同快照。实时 Session 与文件 Transcription 的上下文不同，结果可能有差异。
+
+### 增量预览
+
+```sh
+ffmpeg -v error -i 课程.mp4 -ac 1 -ar 16000 -f s16le - | tinyasr listen --input stdin --format json --delta
+```
+
+WebSocket 使用 `/v1/audio/stream?mode=delta`。每条事件的 seq 从 1 递增。将本地文本保留前 keep 个 Unicode 码点，再追加 append。Python 可用 `text = text[:event["keep"]] + event["append"]`，JavaScript 用 Array.from 按码点处理。keep 可能减小，不能把上次显示内容当作定稿。序号跳跃时暂停应用补丁，等待完整 final 或重新开始。正常 EOF 或 finish 排空后，final 用 keep=0 重建全文，并保留 text、words、sentences 和 duration_ms。取消没有终稿。
 
 ### serve
 
-服务使用可选的 [toml 1.2](https://docs.rs/toml/1.2.3/toml/) 解析配置，只启用 std、parse 和 serde 功能。网络层依赖 [Axum 0.8](https://docs.rs/axum/0.8.9/axum/) 的 HTTP/1、multipart 和 WebSocket 功能，以及 [Tokio 1](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html) 的运行时、网络、定时器、信号、子进程和阻塞任务。Hyper 1 和 hyper-util 0.1 控制 HTTP/1 连接与读头超时，base64 0.22 校验握手，tempfile 3 创建匿名文件。推理不在异步线程运行。超时或断连时终止解码子进程，已经开始的同步模型调用在返回后释放名额。
+各入口共用 [toml 1.2](https://docs.rs/toml/1.2.3/toml/) 解析配置，只启用 std、parse 和 serde 功能。网络层依赖 [Axum 0.8](https://docs.rs/axum/0.8.9/axum/) 的 HTTP/1、multipart 和 WebSocket 功能，以及 [Tokio 1](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html) 的运行时、网络、定时器、信号、子进程和阻塞任务。Hyper 1 和 hyper-util 0.1 控制 HTTP/1 连接与读头超时，base64 0.22 校验握手，tempfile 3 创建匿名文件。推理不在异步线程运行。超时或断连时终止解码子进程，已经开始的同步模型调用在返回后释放名额。
 
 **迁移。** cli-v6 的 `serve --port 8080 --model-dir 目录` 改为在文件中填写 `port`、`model_dir`，再运行 `tinyasr serve --config 文件`。也接受 `--config=文件`。无参时只读实际二进制旁的 `server.toml`，从符号链接启动时取目标目录。不会查找当前目录、HOME、环境变量或内置默认值。除 `--help`、`-h` 外拒绝其他参数。配置改动需重启。回退至 cli-v6 后需恢复原启动参数。
 
@@ -117,7 +157,7 @@ cp -n server.example.toml "$HOME/tinyasr/server.toml"
 | `ws.idle_timeout_seconds`、`ws.processing_timeout_seconds` | 单次收发、单条消息推理各 1 至 3600 秒，均不得超过会话总时限。 |
 | `ws.max_message_bytes` | 帧和重组后的单条输入消息上限 6 至 65535 字节。 |
 
-示例同时接收 32 个连接、2 个识别任务，HTTP 单文件 250,000,000 字节，两种协议各允许 2 小时音频，WebSocket 总时长 3 小时，空闲 60 秒。两小时单声道 16 kHz s16le 约 230.4 MB，加容器头后仍须满足文件上限。HTTP 先缓冲有界表单，解析可能产生副本，落入匿名文件后按秒流式解码，推理通道只排一块。512 MiB 约束仅计在途表单预算，进程还需模型、解码、预览和结果内存。按可用内存降低并发或文件上限。协议采样率、容器和 fd 白名单等安全限制固定。
+示例同时接收 32 个连接、2 个识别任务，HTTP 单文件 250,000,000 字节，两种协议各允许 2 小时音频，WebSocket 总时长 3 小时，空闲 60 秒。两小时单声道 16 kHz s16le 约 230.4 MB，加容器头后仍须满足文件上限。HTTP 按最多 64 KiB 分块传给解析器，文件部分写入匿名临时文件，写入和解码通道各只排一块。磁盘较慢时暂停读取。上传开始即占用识别名额，临时目录需留足空间。512 MiB 约束仅计在途表单预算，进程还需模型、解码、预览和结果内存。按可用内存降低并发或文件上限。协议采样率、容器和 fd 白名单等安全限制固定。
 
 在另一终端执行下列请求。仅绑定 IPv4 回环，不提供认证、跨域或公网服务。只在可信的单用户环境运行，其他本机进程也能请求。拒绝 Origin、非本机 Host、分块上传和客户端文件路径。健康检查确认进程响应，不能证明推理成功。
 
@@ -147,12 +187,12 @@ JSON
 | 工具 | 参数与结果 |
 | --- | --- |
 | transcribe | path，返回全文和词句时间轴 |
-| batch | paths，1 至 4 项，依次处理，任一失败整批报错 |
+| batch | paths，默认 1 至 4 项，依次处理，任一失败整批报错 |
 | subtitles | path、format（srt 或 vtt） |
 | confidence | path，返回原文及离线评分报告 |
 | correct | path、rules（最多 4096 字符的 TSV 字符串，如 `auto\t语音转鞋\t语音转写`），沿用下文风险审核，返回原文、记录和结果 |
 
-仅指定专用媒体目录。路径必须相对该目录，拒绝隐藏项、符号链接、非普通文件及未列出的扩展名。不会写回原文件，不接收外部配置、命令、URL 或输出路径。与下文用于检索的 MCP 客户端分开。MCP 每文件至多 600 秒、25,000,000 字节，单文件处理限时 90 秒，MCP 整次工具调用限时 120 秒。按顺序处理，超时终止工作进程。服务不适合暴露给不可信网络。
+仅指定专用媒体目录。路径必须相对该目录，拒绝隐藏项、符号链接、非普通文件及未列出的扩展名。不会写回原文件，不接收外部配置、命令、URL 或输出路径。与下文用于检索的 MCP 客户端分开。MCP 默认每文件至多 600 秒、25,000,000 字节，整次工具调用限时 120 秒。tools/list 反映当前限额。按顺序处理，超时终止工作进程。服务不适合暴露给不可信网络。
 
 ### 本机可运行示例
 

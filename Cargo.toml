@@ -14,10 +14,10 @@ crate-type = ["rlib", "staticlib"]
 
 [features]
 default = ["std"]
-std = []
+std = ["dep:toml"]
 c-api = []
 
-server = ["std", "dep:axum", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:base64", "dep:tempfile", "dep:toml"]
+server = ["std", "dep:axum", "dep:tokio", "dep:hyper", "dep:hyper-util", "dep:base64", "dep:tempfile"]
 
 [dependencies]
 toml = { version = "1.2", optional = true, default-features = false, features = ["std", "parse", "serde"] }
